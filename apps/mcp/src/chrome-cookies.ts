@@ -1,0 +1,229 @@
+/**
+ * Reads the `_oauth2_proxy` cookie straight from the owner's own Chrome profile (macOS only).
+ *
+ * Chrome keeps cookies in `<profile>/Cookies`, an SQLite DB it holds locked while running,
+ * so we copy it to a temp dir and query the copy with the system `sqlite3` CLI. Values are
+ * AES-128-CBC encrypted with a key derived from the "Chrome Safe Storage" Keychain password.
+ *
+ * Every failure (non-macOS, missing profile, Keychain denied, format change) returns null so
+ * the caller falls through to the next cookie source.
+ */
+import { execFile } from 'child_process';
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { COOKIE_NAME, type FoundCookie, isFresh } from './cookie-store.js';
+
+export const DEFAULT_CHROME_PROFILE = 'Default';
+export const DEFAULT_CHROME_DIR = path.join(
+  os.homedir(),
+  'Library',
+  'Application Support',
+  'Google',
+  'Chrome'
+);
+
+/** Microseconds between 1601-01-01 (Chrome/Windows epoch) and 1970-01-01. */
+const CHROME_EPOCH_OFFSET_US = 11644473600000000n;
+/** Since cookie DB version 24 (Chrome 130), plaintext is prefixed with SHA-256(host_key). */
+const DOMAIN_HASH_DB_VERSION = 24;
+/** Session cookies have no expiry in the DB; trust them for this long. */
+const SESSION_COOKIE_TTL_MS = 60 * 60 * 1000;
+/** Long enough for the owner to answer a Keychain "allow access" prompt. */
+const KEYCHAIN_TIMEOUT_MS = 60 * 1000;
+
+export interface ChromeCookieRow {
+  host_key: string;
+  /** Microseconds since 1601-01-01, as text (it exceeds Number.MAX_SAFE_INTEGER). */
+  expires_utc: string;
+  has_expires: number;
+  value: string;
+  encrypted_hex: string;
+  db_version: string | null;
+}
+
+export type ExecFn = (file: string, args: string[], timeoutMs: number) => Promise<string>;
+
+export interface ChromeCookieOptions {
+  profile?: string;
+  chromeDir?: string;
+  platform?: NodeJS.Platform;
+  exec?: ExecFn;
+  now?: () => number;
+  log?: (message: string) => void;
+}
+
+const defaultExec: ExecFn = (file, args, timeoutMs) =>
+  new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) =>
+      err ? reject(err) : resolve(stdout)
+    );
+  });
+
+export function chromeTimeToEpochMs(expiresUtc: string): number {
+  return Number((BigInt(expiresUtc) - CHROME_EPOCH_OFFSET_US) / 1000n);
+}
+
+export function epochMsToChromeTime(ms: number): string {
+  return (BigInt(Math.round(ms)) * 1000n + CHROME_EPOCH_OFFSET_US).toString();
+}
+
+/** Whether a cookie stored under `hostKey` is sent to `hostname` (RFC 6265 domain match). */
+export function hostMatches(hostKey: string, hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  const key = hostKey.toLowerCase();
+  if (!key.startsWith('.')) return key === host;
+  const domain = key.slice(1);
+  return host === domain || host.endsWith(key);
+}
+
+export function deriveKey(password: string): Buffer {
+  return crypto.pbkdf2Sync(password, 'saltysalt', 1003, 16, 'sha1');
+}
+
+const IV = Buffer.alloc(16, 0x20);
+
+/** Decrypts a macOS Chrome `encrypted_value`. Throws when the format is not recognised. */
+export function decryptValue(
+  encrypted: Buffer,
+  key: Buffer,
+  hostKey: string,
+  dbVersion: number
+): string {
+  const prefix = encrypted.subarray(0, 3).toString('latin1');
+  if (prefix !== 'v10' && prefix !== 'v11') {
+    throw new Error(`Unsupported cookie encryption prefix: ${prefix}`);
+  }
+  const decipher = crypto.createDecipheriv('aes-128-cbc', key, IV);
+  let plain = Buffer.concat([decipher.update(encrypted.subarray(3)), decipher.final()]);
+
+  if (dbVersion >= DOMAIN_HASH_DB_VERSION) {
+    const domainHash = crypto.createHash('sha256').update(hostKey).digest();
+    if (plain.length < 32 || !plain.subarray(0, 32).equals(domainHash)) {
+      throw new Error('Cookie domain hash mismatch');
+    }
+    plain = plain.subarray(32);
+  }
+
+  const value = plain.toString('utf-8');
+  // Cookie values are printable ASCII; anything else means a wrong key or a format change.
+  if (!/^[\x21-\x7e]+$/.test(value)) throw new Error('Decrypted cookie is not printable');
+  return value;
+}
+
+/** Picks matching, unexpired rows for `hostname`, latest expiry first. */
+export function candidateRows(rows: ChromeCookieRow[], hostname: string, now: number) {
+  return rows
+    .filter((row) => hostMatches(row.host_key, hostname))
+    .map((row) => ({
+      row,
+      expires: row.has_expires ? chromeTimeToEpochMs(row.expires_utc) : now + SESSION_COOKIE_TTL_MS,
+    }))
+    .filter((c) => c.expires > now)
+    .sort((a, b) => b.expires - a.expires);
+}
+
+export function cookieDbPath(chromeDir: string, profile: string): string | null {
+  for (const candidate of [
+    path.join(chromeDir, profile, 'Cookies'),
+    path.join(chromeDir, profile, 'Network', 'Cookies'),
+  ]) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function queryRows(dbPath: string, exec: ExecFn): Promise<ChromeCookieRow[]> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemindex-cookies-'));
+  try {
+    const copy = path.join(tmpDir, 'Cookies');
+    fs.copyFileSync(dbPath, copy);
+    // Copy the rollback journal / WAL too, so SQLite sees a consistent snapshot.
+    for (const suffix of ['-journal', '-wal']) {
+      if (fs.existsSync(dbPath + suffix)) fs.copyFileSync(dbPath + suffix, copy + suffix);
+    }
+    const sql =
+      'SELECT host_key, CAST(expires_utc AS TEXT) AS expires_utc, has_expires, value, ' +
+      'hex(encrypted_value) AS encrypted_hex, ' +
+      "(SELECT value FROM meta WHERE key = 'version') AS db_version " +
+      `FROM cookies WHERE name = '${COOKIE_NAME}'`;
+    const out = await exec('/usr/bin/sqlite3', ['-json', copy, sql], 10_000);
+    return out.trim() ? (JSON.parse(out) as ChromeCookieRow[]) : [];
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** Keychain lookups are cached per process (including failures) so we prompt at most once. */
+let keyPromise: Promise<Buffer | null> | null = null;
+
+export function resetKeychainCache(): void {
+  keyPromise = null;
+}
+
+function getKey(exec: ExecFn): Promise<Buffer | null> {
+  keyPromise ??= exec(
+    '/usr/bin/security',
+    ['find-generic-password', '-w', '-s', 'Chrome Safe Storage', '-a', 'Chrome'],
+    KEYCHAIN_TIMEOUT_MS
+  )
+    .then((out) => (out.trim() ? deriveKey(out.trim()) : null))
+    .catch(() => null);
+  return keyPromise;
+}
+
+/**
+ * Returns the owner's `_oauth2_proxy` cookie for `host` from their Chrome profile,
+ * or null when it is absent, expired, or cannot be read.
+ */
+export async function readChromeCookie(
+  host: string,
+  options: ChromeCookieOptions = {}
+): Promise<FoundCookie | null> {
+  const {
+    profile = DEFAULT_CHROME_PROFILE,
+    chromeDir = DEFAULT_CHROME_DIR,
+    platform = process.platform,
+    exec = defaultExec,
+    now = Date.now,
+    log = () => {},
+  } = options;
+
+  if (platform !== 'darwin') return null;
+
+  try {
+    const hostname = new URL(host).hostname;
+    const dbPath = cookieDbPath(chromeDir, profile);
+    if (!dbPath) return null;
+
+    const candidates = candidateRows(await queryRows(dbPath, exec), hostname, now());
+    if (candidates.length === 0) return null;
+
+    for (const { row, expires } of candidates) {
+      let value = row.value;
+      if (row.encrypted_hex) {
+        // Only touch the Keychain once we know there is a cookie worth decrypting.
+        const key = await getKey(exec);
+        if (!key) return null;
+        try {
+          value = decryptValue(
+            Buffer.from(row.encrypted_hex, 'hex'),
+            key,
+            row.host_key,
+            Number(row.db_version ?? 0)
+          );
+        } catch (error) {
+          log(`Could not decrypt Chrome cookie: ${(error as Error).message}`);
+          continue;
+        }
+      }
+      const cookie = { value, expires };
+      if (isFresh(cookie, now())) return cookie;
+    }
+    return null;
+  } catch (error) {
+    log(`Could not read Chrome cookies: ${(error as Error).message}`);
+    return null;
+  }
+}

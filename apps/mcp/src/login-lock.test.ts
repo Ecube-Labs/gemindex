@@ -1,0 +1,68 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { LoginLock } from './login-lock.js';
+
+describe('LoginLock', () => {
+  let dir: string;
+  let now: number;
+  const alive = new Set<number>();
+  const lock = (pid: number, staleMs = 60_000) =>
+    new LoginLock(dir, { pid, staleMs, now: () => now, isAlive: (p) => alive.has(p) });
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemindex-lock-test-'));
+    now = 1_000_000;
+    alive.clear();
+    alive.add(1).add(2);
+  });
+
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('lets only one live process hold the lock', () => {
+    const a = lock(1);
+    const b = lock(2);
+    assert.equal(a.tryAcquire(), true);
+    assert.equal(b.tryAcquire(), false);
+    assert.equal(b.isHeldByOther(), true);
+    a.release();
+    assert.equal(b.isHeldByOther(), false);
+    assert.equal(b.tryAcquire(), true);
+  });
+
+  it('takes over a lock whose holder died', () => {
+    assert.equal(lock(1).tryAcquire(), true);
+    alive.delete(1);
+    assert.equal(lock(2).tryAcquire(), true);
+  });
+
+  it('takes over a lock older than the stale age even if the pid is alive', () => {
+    assert.equal(lock(1).tryAcquire(), true);
+    now += 60_001;
+    assert.equal(lock(2).tryAcquire(), true);
+  });
+
+  it('treats an unreadable lock file as stale', () => {
+    fs.writeFileSync(path.join(dir, 'login.lock'), '');
+    assert.equal(lock(2).tryAcquire(), true);
+  });
+
+  it('never deletes a lock another process took over', () => {
+    const a = lock(1);
+    assert.equal(a.tryAcquire(), true);
+    alive.delete(1);
+    assert.equal(lock(2).tryAcquire(), true);
+    a.release();
+    assert.equal(fs.existsSync(path.join(dir, 'login.lock')), true);
+    assert.equal(lock(3).isHeldByOther(), true);
+  });
+
+  it('reports failures recorded at or after a given time', () => {
+    const a = lock(1);
+    a.recordFailure('Login timeout');
+    assert.deepEqual(lock(2).failureSince(now), { at: now, reason: 'Login timeout' });
+    assert.equal(lock(2).failureSince(now + 1), null);
+  });
+});

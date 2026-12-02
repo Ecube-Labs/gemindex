@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { startProxy } from './proxy.js';
 import { ensureAuthenticated, clearCookie } from './auth.js';
+import { installShutdownHandlers, shutdown } from './shutdown.js';
 
 const DEFAULT_HOST = 'http://localhost:4000';
 
@@ -10,6 +11,8 @@ interface ParsedArgs {
   help: boolean;
   noAuth: boolean;
   browserPath?: string;
+  chromeProfile?: string;
+  useChromeCookies: boolean;
 }
 
 function parseArgs(): ParsedArgs {
@@ -19,12 +22,18 @@ function parseArgs(): ParsedArgs {
   let help = false;
   let noAuth = false;
   let browserPath: string | undefined;
+  let chromeProfile = process.env.GEMINDEX_CHROME_PROFILE || undefined;
+  let useChromeCookies = process.env.GEMINDEX_CHROME_COOKIES !== '0';
 
   for (const arg of args) {
     if (arg.startsWith('--host=')) {
       host = arg.split('=')[1] || DEFAULT_HOST;
     } else if (arg.startsWith('--browser-path=')) {
       browserPath = arg.split('=').slice(1).join('='); // Handle paths with '='
+    } else if (arg.startsWith('--chrome-profile=')) {
+      chromeProfile = arg.split('=').slice(1).join('=') || undefined;
+    } else if (arg === '--no-chrome-cookies') {
+      useChromeCookies = false;
     } else if (arg === '--clear' || arg === '-c') {
       clear = true;
     } else if (arg === '--help' || arg === '-h') {
@@ -39,7 +48,7 @@ function parseArgs(): ParsedArgs {
     noAuth = true;
   }
 
-  return { host, clear, help, noAuth, browserPath };
+  return { host, clear, help, noAuth, browserPath, chromeProfile, useChromeCookies };
 }
 
 function printHelp(): void {
@@ -52,8 +61,14 @@ Usage:
 Options:
   --host=<url>          Target GemIndex server URL
                         Default: ${DEFAULT_HOST}
-  --browser-path=<path> Custom browser executable path for OAuth login
+  --chrome-profile=<dir> Chrome profile to read the login cookie from (macOS)
+                        Default: Default (env: GEMINDEX_CHROME_PROFILE)
+                        Examples: "Default", "Profile 1"
+  --no-chrome-cookies   Do not read cookies from your Chrome profile
+                        (env: GEMINDEX_CHROME_COOKIES=0)
+  --browser-path=<path> Browser executable used for the login window
                         Example: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+                        This only picks the binary; it does NOT share your Chrome session.
   --no-auth             Skip OAuth authentication (auto-enabled for localhost)
   --clear, -c           Clear cached OAuth cookie and re-authenticate
   --help, -h            Show this help message
@@ -69,18 +84,25 @@ Configuration (.mcp.json):
     }
   }
 
-Cookie Storage:
-  ~/.gemindex/cookies.json
+How the OAuth cookie is found (first hit wins):
+  1. Your Chrome profile's cookie DB (macOS; Keychain may ask once - choose "Always Allow")
+  2. Cache: ~/.gemindex/cookies.json
+  3. Headless browser on the dedicated profile ~/.gemindex/browser-profile
+  4. A login window on that same profile
+  Only one gemindex-mcp process opens a browser at a time (~/.gemindex/login.lock);
+  the others wait and reuse the cookie it saves.
 `);
 }
 
 async function main(): Promise<void> {
-  const { host, clear, help, noAuth, browserPath } = parseArgs();
+  const { host, clear, help, noAuth, browserPath, chromeProfile, useChromeCookies } = parseArgs();
 
   if (help) {
     printHelp();
     process.exit(0);
   }
+
+  installShutdownHandlers();
 
   if (clear) {
     clearCookie(host);
@@ -91,7 +113,7 @@ async function main(): Promise<void> {
 
     if (!noAuth) {
       // Ensure we have valid OAuth cookie
-      cookie = await ensureAuthenticated(host, browserPath);
+      cookie = await ensureAuthenticated(host, { browserPath, chromeProfile, useChromeCookies });
     } else {
       console.error('Skipping OAuth authentication');
     }
@@ -100,7 +122,7 @@ async function main(): Promise<void> {
     await startProxy(host, cookie);
   } catch (error) {
     console.error(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
-    process.exit(1);
+    await shutdown(1);
   }
 }
 

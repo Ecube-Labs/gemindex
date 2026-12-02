@@ -34,9 +34,14 @@ gemindex/
 │   │   └── ...
 │   └── mcp/                # MCP stdio proxy CLI (@gemindex/mcp)
 │       └── src/
-│           ├── index.ts    # CLI entry point
-│           ├── auth.ts     # OAuth cookie capture (Playwright)
-│           └── proxy.ts    # MCP stdio-to-HTTP proxy
+│           ├── index.ts           # CLI entry point
+│           ├── auth.ts            # Cookie source order + cross-process single-flight
+│           ├── chrome-cookies.ts  # Read _oauth2_proxy from the owner's Chrome (macOS)
+│           ├── cookie-store.ts    # ~/.gemindex/cookies.json cache
+│           ├── login-lock.ts      # ~/.gemindex/login.lock (one browser at a time)
+│           ├── browser-login.ts   # Persistent-profile login (headless, then window)
+│           ├── shutdown.ts        # Clean browser close on signals / parent exit
+│           └── proxy.ts           # MCP stdio-to-HTTP proxy
 ├── .husky/                 # Git hooks (pre-commit, commit-msg)
 ├── package.json            # Yarn Berry workspaces
 └── tsconfig.json           # Shared TypeScript configuration
@@ -79,6 +84,7 @@ yarn dev
 yarn workspace @gemindex/dashboard dev  # localhost:3000
 yarn workspace @gemindex/api dev         # localhost:4000
 yarn workspace @gemindex/mcp dev         # MCP stdio proxy CLI
+yarn workspace @gemindex/mcp test        # MCP CLI unit tests (node:test via tsx)
 
 # Build
 yarn build
@@ -128,7 +134,7 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/):
 - `apps/api/src/mcp/tools/`: MCP Tools (list_stores, get_store, list_files, search, get_operation)
 - `apps/api/src/routes/mcp.ts`: MCP HTTP endpoint with Basic Auth middleware
 - `apps/mcp/src/index.ts`: MCP stdio proxy CLI entry point
-- `apps/mcp/src/auth.ts`: OAuth cookie capture via Playwright
+- `apps/mcp/src/auth.ts`: OAuth cookie resolution: Chrome profile DB → `~/.gemindex/cookies.json` → headless persistent profile → login window, single-flight via `~/.gemindex/login.lock`
 - `apps/mcp/src/proxy.ts`: MCP stdio-to-HTTP proxy implementation
 - `apps/dashboard/src/lib/api.ts`: Frontend API client
 - `apps/dashboard/src/hooks/`: React Query hooks (use-stores, use-files, use-search)

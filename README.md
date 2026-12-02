@@ -245,13 +245,18 @@ For environments behind OAuth2 Proxy (e.g., Google SSO), use the `@gemindex/mcp`
 }
 ```
 
-**How it works**:
+**How it works**: the CLI needs the oauth2-proxy `_oauth2_proxy` cookie and tries these sources in order, stopping at the first valid (unexpired) one:
 
-1. On first run, opens a browser for OAuth login
-2. User completes login (Google SSO, etc.)
-3. Captures `_oauth2_proxy` cookie automatically
-4. Caches cookie in `~/.gemindex/cookies.json`
-5. Proxies MCP requests with the cookie header
+1. **Your Chrome profile** (macOS only): reads the cookie from Chrome's cookie DB (`~/Library/Application Support/Google/Chrome/<profile>/Cookies`). If you have opened GemIndex in Chrome, no extra login is needed. macOS may ask once for Keychain access to "Chrome Safe Storage"; choose **Always Allow**. Any failure (other OS, access denied, format change) falls through silently to the next step.
+2. **Cache**: `~/.gemindex/cookies.json`.
+3. **Headless re-login**: a headless browser on the dedicated profile `~/.gemindex/browser-profile`. That profile keeps the Google SSO session from your last login, so the cookie usually refreshes without a window.
+4. **Login window**: a visible browser on the same dedicated profile. Complete the Google SSO login there.
+
+The cookie is then cached and sent with every proxied MCP request.
+
+Every Claude/Codex session starts its own `gemindex-mcp`, so steps 3–4 are single-flight: only the process holding `~/.gemindex/login.lock` opens a browser. The others wait, and each one uses the cookie as soon as it lands in the cache or in Chrome. A login window also closes on its own when another source provides a cookie. On SIGINT/SIGTERM or when the MCP client exits, the browser is closed cleanly.
+
+`--browser-path` only chooses the browser binary for steps 3–4. It does **not** share your Chrome session: Chrome cannot be driven on its default profile. Use `--chrome-profile` to read the cookie from your own Chrome instead.
 
 **CLI Options**:
 
@@ -259,10 +264,14 @@ For environments behind OAuth2 Proxy (e.g., Google SSO), use the `@gemindex/mcp`
 gemindex-mcp [options]
 
 Options:
-  --host=<url>    Target GemIndex server URL (default: gemindex-stage)
-  --no-auth       Skip OAuth authentication (auto-enabled for localhost)
-  --clear, -c     Clear cached cookie and re-authenticate
-  --help, -h      Show help
+  --host=<url>             Target GemIndex server URL (default: http://localhost:4000)
+  --chrome-profile=<dir>   Chrome profile to read the cookie from, e.g. "Profile 1"
+                           (default: Default, env: GEMINDEX_CHROME_PROFILE)
+  --no-chrome-cookies      Skip reading your Chrome profile (env: GEMINDEX_CHROME_COOKIES=0)
+  --browser-path=<path>    Browser binary for the login window (does not share your session)
+  --no-auth                Skip OAuth authentication (auto-enabled for localhost)
+  --clear, -c              Clear the cached cookie (Chrome is still checked first)
+  --help, -h               Show help
 ```
 
 ### Authentication (Optional)

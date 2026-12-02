@@ -1,121 +1,178 @@
-import { chromium } from 'playwright';
-import fs from 'fs';
+/**
+ * Resolves the oauth2-proxy `_oauth2_proxy` cookie for a GemIndex host.
+ *
+ * Fallback order:
+ *   1. The owner's own Chrome profile cookie DB (macOS; silent on any failure)
+ *   2. The `~/.gemindex/cookies.json` cache
+ *   3. Headless browser on the dedicated profile `~/.gemindex/browser-profile`
+ *   4. A visible login window on the same profile
+ *
+ * Steps 3-4 are single-flight across processes: only the holder of `~/.gemindex/login.lock`
+ * launches a browser; every other process polls steps 1-2 until a cookie appears.
+ */
 import path from 'path';
-import os from 'os';
+import { browserLogin, LoginTimeoutError, type BrowserLoginOptions } from './browser-login.js';
+import { readChromeCookie, DEFAULT_CHROME_PROFILE } from './chrome-cookies.js';
+import { CookieStore, DEFAULT_CONFIG_DIR, isFresh, type FoundCookie } from './cookie-store.js';
+import { LoginLock } from './login-lock.js';
+import { onShutdown, shutdownSignal } from './shutdown.js';
 
-const CONFIG_DIR = path.join(os.homedir(), '.gemindex');
-const COOKIES_FILE = path.join(CONFIG_DIR, 'cookies.json');
-const COOKIE_NAME = '_oauth2_proxy';
-
-interface StoredCookie {
-  host: string;
-  value: string;
-  expires: number;
+export interface AuthOptions {
+  browserPath?: string;
+  /** Chrome profile directory name to read cookies from (default `Default`). */
+  chromeProfile?: string;
+  /** Set false to skip reading the owner's Chrome cookie DB. */
+  useChromeCookies?: boolean;
+  configDir?: string;
 }
 
-function loadCookie(host: string): string | null {
-  if (!fs.existsSync(COOKIES_FILE)) return null;
+export type CookieSource = 'chrome' | 'cache' | 'headless' | 'interactive' | 'external';
 
-  try {
-    const cookies: StoredCookie[] = JSON.parse(fs.readFileSync(COOKIES_FILE, 'utf-8'));
-    const cookie = cookies.find((c) => c.host === host);
+export interface AuthDeps {
+  store: CookieStore;
+  lock: LoginLock;
+  readChrome: (host: string) => Promise<FoundCookie | null>;
+  browserLogin: (
+    options: Pick<BrowserLoginOptions, 'host' | 'checkExternal' | 'signal'>
+  ) => Promise<{ cookie: FoundCookie; source: CookieSource }>;
+  signal?: AbortSignal;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  log: (message: string) => void;
+  /** How often waiting processes poll for a cookie. */
+  pollMs: number;
+  /** Chrome DB reads are heavier (file copy + sqlite3); do them at most this often while waiting. */
+  chromePollMs: number;
+  /** Give up waiting for another process after this long. */
+  waitTimeoutMs: number;
+}
 
-    if (!cookie || Date.now() > cookie.expires) return null;
-    return cookie.value;
-  } catch {
-    return null;
+export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
+  const configDir = options.configDir ?? DEFAULT_CONFIG_DIR;
+  const log = (message: string) => console.error(message);
+  const profile = options.chromeProfile ?? DEFAULT_CHROME_PROFILE;
+  return {
+    store: new CookieStore(configDir),
+    lock: new LoginLock(configDir),
+    readChrome:
+      options.useChromeCookies === false
+        ? async () => null
+        : (host) => readChromeCookie(host, { profile, log }),
+    browserLogin: (opts) =>
+      browserLogin({
+        ...opts,
+        profileDir: path.join(configDir, 'browser-profile'),
+        browserPath: options.browserPath,
+        log,
+      }),
+    signal: shutdownSignal,
+    now: Date.now,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    log,
+    pollMs: 1000,
+    chromePollMs: 5000,
+    waitTimeoutMs: 15 * 60 * 1000,
+  };
+}
+
+/**
+ * Checks the passive cookie sources (Chrome DB, then cache). Chrome reads are throttled to
+ * `chromePollMs` so polling loops do not copy the DB every second.
+ */
+function passiveSources(host: string, deps: AuthDeps) {
+  let lastChromeCheck = -Infinity;
+  return async (): Promise<{ cookie: FoundCookie; source: CookieSource } | null> => {
+    const now = deps.now();
+    if (now - lastChromeCheck >= deps.chromePollMs) {
+      lastChromeCheck = now;
+      const chrome = await deps.readChrome(host);
+      if (isFresh(chrome, now)) {
+        deps.store.save(host, chrome);
+        return { cookie: chrome, source: 'chrome' };
+      }
+    }
+    const cached = deps.store.load(host, now);
+    return cached ? { cookie: cached, source: 'cache' } : null;
+  };
+}
+
+const SOURCE_MESSAGES: Record<CookieSource, string> = {
+  chrome: 'Using OAuth cookie from your Chrome profile',
+  cache: 'Using cached OAuth cookie',
+  headless: 'OAuth cookie refreshed headlessly',
+  interactive: 'OAuth cookie captured!',
+  external: 'OAuth cookie provided by another gemindex-mcp process',
+};
+
+export async function resolveCookie(
+  host: string,
+  deps: AuthDeps
+): Promise<{ cookie: FoundCookie; source: CookieSource }> {
+  const check = passiveSources(host, deps);
+  const quick = await check();
+  if (quick) return quick;
+
+  const waitStart = deps.now();
+  let announcedWait = false;
+
+  for (;;) {
+    if (deps.signal?.aborted) throw new Error('Authentication aborted');
+
+    if (deps.lock.tryAcquire()) {
+      const unregister = onShutdown(() => deps.lock.release());
+      try {
+        // Another process may have finished just before we got the lock.
+        const late = await passiveSources(host, deps)();
+        if (late) return late;
+
+        const result = await deps.browserLogin({
+          host,
+          signal: deps.signal,
+          checkExternal: async () => (await check())?.cookie ?? null,
+        });
+        deps.store.save(host, result.cookie);
+        return result;
+      } catch (error) {
+        // Let waiting processes give up instead of each opening its own window in turn.
+        // An abort (session closed) is not a failure: a waiter should take over the login.
+        if (error instanceof LoginTimeoutError) deps.lock.recordFailure(error.message);
+        throw error;
+      } finally {
+        deps.lock.release();
+        unregister();
+      }
+    }
+
+    if (!announcedWait) {
+      deps.log('Another gemindex-mcp process is handling the login; waiting for it...');
+      announcedWait = true;
+    }
+
+    await deps.sleep(deps.pollMs);
+
+    const found = await check();
+    if (found) return { ...found, source: found.source === 'cache' ? 'external' : found.source };
+
+    const failure = deps.lock.failureSince(waitStart);
+    if (failure) throw new Error(`Login failed in another gemindex-mcp process: ${failure.reason}`);
+
+    if (deps.now() - waitStart > deps.waitTimeoutMs) {
+      throw new Error('Timed out waiting for another gemindex-mcp process to finish login');
+    }
   }
 }
 
-function saveCookie(host: string, value: string, expires: number): void {
-  if (!fs.existsSync(CONFIG_DIR)) {
-    fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  }
-
-  let cookies: StoredCookie[] = [];
-  if (fs.existsSync(COOKIES_FILE)) {
-    try {
-      cookies = JSON.parse(fs.readFileSync(COOKIES_FILE, 'utf-8'));
-    } catch {
-      cookies = [];
-    }
-  }
-
-  cookies = cookies.filter((c) => c.host !== host);
-  cookies.push({ host, value, expires });
-  fs.writeFileSync(COOKIES_FILE, JSON.stringify(cookies, null, 2));
-}
-
-async function captureOAuthCookie(host: string, browserPath?: string): Promise<string> {
-  console.error('Opening browser for OAuth login...');
-  console.error(`Target: ${host}`);
-  if (browserPath) {
-    console.error(`Using browser: ${browserPath}`);
-  }
-
-  const browser = await chromium.launch({
-    headless: false,
-    executablePath: browserPath,
-  });
-  const context = await browser.newContext();
-  const page = await context.newPage();
-
-  await page.goto(host);
-
-  console.error('Please complete the login in the browser...');
-
-  // Wait for cookie with timeout
-  let cookie = null;
-  const maxWaitTime = 5 * 60 * 1000; // 5 minutes
-  const startTime = Date.now();
-
-  while (!cookie) {
-    if (Date.now() - startTime > maxWaitTime) {
-      await browser.close();
-      throw new Error('Login timeout - please try again');
-    }
-
-    const cookies = await context.cookies();
-    cookie = cookies.find((c) => c.name === COOKIE_NAME);
-    if (!cookie) {
-      await page.waitForTimeout(1000);
-    }
-  }
-
-  console.error('OAuth cookie captured!');
-  await browser.close();
-
-  // Save cookie (use cookie expiry or default 24h)
-  const expires = cookie.expires ? cookie.expires * 1000 : Date.now() + 24 * 60 * 60 * 1000;
-  saveCookie(host, cookie.value, expires);
-
+export async function ensureAuthenticated(
+  host: string,
+  options: AuthOptions = {},
+  deps: AuthDeps = defaultAuthDeps(options)
+): Promise<string> {
+  const { cookie, source } = await resolveCookie(host, deps);
+  deps.log(SOURCE_MESSAGES[source]);
   return cookie.value;
 }
 
-export async function ensureAuthenticated(host: string, browserPath?: string): Promise<string> {
-  const cached = loadCookie(host);
-  if (cached) {
-    console.error('Using cached OAuth cookie');
-    return cached;
-  }
-  return captureOAuthCookie(host, browserPath);
-}
-
-export function clearCookie(host?: string): void {
-  if (!fs.existsSync(COOKIES_FILE)) return;
-
-  if (host) {
-    let cookies: StoredCookie[] = [];
-    try {
-      cookies = JSON.parse(fs.readFileSync(COOKIES_FILE, 'utf-8'));
-    } catch {
-      return;
-    }
-    cookies = cookies.filter((c) => c.host !== host);
-    fs.writeFileSync(COOKIES_FILE, JSON.stringify(cookies, null, 2));
-    console.error(`Cleared cookie for ${host}`);
-  } else {
-    fs.unlinkSync(COOKIES_FILE);
-    console.error('Cleared all cookies');
-  }
+export function clearCookie(host?: string, configDir?: string): void {
+  new CookieStore(configDir).clear(host);
+  console.error(host ? `Cleared cookie for ${host}` : 'Cleared all cookies');
 }
