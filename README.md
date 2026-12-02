@@ -247,11 +247,12 @@ For environments behind OAuth2 Proxy (e.g., Google SSO), use the `@gemindex/mcp`
 
 **How it works**:
 
-1. On first run, opens a browser for OAuth login
-2. User completes login (Google SSO, etc.)
-3. Captures `_oauth2_proxy` cookie automatically
-4. Caches cookie in `~/.gemindex/cookies.json`
-5. Proxies MCP requests with the cookie header
+1. Reuses the GemIndex OAuth cookie in `~/.gemindex/cookies.json` while it is valid.
+2. Tries to sign in without opening a window using the dedicated profile in `~/.gemindex/browser-profile`.
+3. Opens a window if Google SSO requires interaction. Sign in once in this profile to let later runs reuse its SSO session.
+4. Saves the renewed cookie for the MCP proxy and other GemIndex MCP processes. Only one process opens a login browser at a time.
+
+`--browser-path` selects the browser executable. The CLI always uses its dedicated profile for OAuth.
 
 **CLI Options**:
 
@@ -259,7 +260,8 @@ For environments behind OAuth2 Proxy (e.g., Google SSO), use the `@gemindex/mcp`
 gemindex-mcp [options]
 
 Options:
-  --host=<url>    Target GemIndex server URL (default: gemindex-stage)
+  --host=<url>    Target GemIndex server URL (default: http://localhost:4000)
+  --browser-path=<path> Browser executable for the dedicated profile
   --no-auth       Skip OAuth authentication (auto-enabled for localhost)
   --clear, -c     Clear cached cookie and re-authenticate
   --help, -h      Show help

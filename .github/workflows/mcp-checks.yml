@@ -1,0 +1,26 @@
+name: MCP CLI checks
+
+on:
+  pull_request:
+    paths:
+      - 'apps/mcp/**'
+      - '.github/workflows/mcp-checks.yml'
+      - 'yarn.lock'
+      - 'package.json'
+      - 'tsconfig.json'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: corepack enable
+      - run: yarn install --immutable
+      - run: yarn workspace @gemindex/mcp build
+      - run: yarn workspace @gemindex/mcp test

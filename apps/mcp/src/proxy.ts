@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -6,7 +7,7 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 
 const COOKIE_NAME = '_oauth2_proxy';
 
-export async function startProxy(host: string, cookie?: string): Promise<void> {
+export async function startProxy(host: string, cookie?: string, input?: Readable): Promise<void> {
   const mcpUrl = `${host}/mcp`;
   console.error(`Connecting to ${mcpUrl}`);
 
@@ -78,7 +79,7 @@ export async function startProxy(host: string, cookie?: string): Promise<void> {
   });
 
   // Connect to stdio
-  const stdioTransport = new StdioServerTransport();
+  const stdioTransport = new StdioServerTransport(input);
   await server.connect(stdioTransport);
   console.error('MCP proxy server started (stdio)');
 }
