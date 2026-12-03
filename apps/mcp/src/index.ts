@@ -70,7 +70,8 @@ Options:
                         Example: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
                         This only picks the binary; it does NOT share your Chrome session.
   --no-auth             Skip OAuth authentication (auto-enabled for localhost)
-  --clear, -c           Clear cached OAuth cookie and re-authenticate
+  --clear, -c           Clear the cached cookie and log in again in the browser
+                        (skips your Chrome profile's cookie for this run)
   --help, -h            Show this help message
 
 Configuration (.mcp.json):
@@ -113,7 +114,12 @@ async function main(): Promise<void> {
 
     if (!noAuth) {
       // Ensure we have valid OAuth cookie
-      cookie = await ensureAuthenticated(host, { browserPath, chromeProfile, useChromeCookies });
+      cookie = await ensureAuthenticated(host, {
+        browserPath,
+        chromeProfile,
+        useChromeCookies,
+        forceLogin: clear,
+      });
     } else {
       console.error('Skipping OAuth authentication');
     }

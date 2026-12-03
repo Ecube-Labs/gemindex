@@ -270,7 +270,8 @@ Options:
   --no-chrome-cookies      Skip reading your Chrome profile (env: GEMINDEX_CHROME_COOKIES=0)
   --browser-path=<path>    Browser binary for the login window (does not share your session)
   --no-auth                Skip OAuth authentication (auto-enabled for localhost)
-  --clear, -c              Clear the cached cookie (Chrome is still checked first)
+  --clear, -c              Clear the cached cookie and log in again in the browser
+                           (skips the Chrome profile cookie for this run)
   --help, -h               Show help
 ```
 

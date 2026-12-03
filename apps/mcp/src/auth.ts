@@ -23,6 +23,11 @@ export interface AuthOptions {
   chromeProfile?: string;
   /** Set false to skip reading the owner's Chrome cookie DB. */
   useChromeCookies?: boolean;
+  /**
+   * Re-login in the browser even if Chrome has a cookie (`--clear`): the Chrome source is
+   * skipped for this run, so a cookie the server rejects is not simply picked up again.
+   */
+  forceLogin?: boolean;
   configDir?: string;
 }
 
@@ -53,13 +58,11 @@ export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
   const configDir = options.configDir ?? DEFAULT_CONFIG_DIR;
   const log = (message: string) => console.error(message);
   const profile = options.chromeProfile ?? DEFAULT_CHROME_PROFILE;
+  const useChrome = options.useChromeCookies !== false && !options.forceLogin;
   return {
     store: new CookieStore(configDir),
     lock: new LoginLock(configDir),
-    readChrome:
-      options.useChromeCookies === false
-        ? async () => null
-        : (host) => readChromeCookie(host, { profile, log }),
+    readChrome: !useChrome ? async () => null : (host) => readChromeCookie(host, { profile, log }),
     browserLogin: (opts) =>
       browserLogin({
         ...opts,
@@ -71,7 +74,7 @@ export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log,
-    chromeProfile: options.useChromeCookies === false ? undefined : profile,
+    chromeProfile: useChrome ? profile : undefined,
     pollMs: 1000,
     chromePollMs: 5000,
     waitTimeoutMs: 15 * 60 * 1000,
@@ -138,6 +141,13 @@ export async function resolveCookie(
         // Another process may have finished just before we got the lock.
         const late = await passiveSources(host, deps)();
         if (late) return late;
+
+        // The previous holder may have recorded a failure and released the lock between our
+        // last failure check and tryAcquire; do not open another window in that case.
+        const failure = announcedWait ? deps.lock.failureSince(waitStart) : null;
+        if (failure) {
+          throw new Error(`Login failed in another gemindex-mcp process: ${failure.reason}`);
+        }
 
         const result = await deps.browserLogin({
           host,

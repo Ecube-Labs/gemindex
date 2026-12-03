@@ -5,7 +5,7 @@
  * login a headless run can usually refresh the oauth2-proxy cookie without any window.
  * Only when that fails do we show a visible window on the same profile.
  */
-import { COOKIE_NAME, type FoundCookie } from './cookie-store.js';
+import { COOKIE_NAME, type FoundCookie, isFresh } from './cookie-store.js';
 import { onShutdown } from './shutdown.js';
 
 export interface BrowserCookie {
@@ -18,6 +18,7 @@ export interface BrowserCookie {
 /** The subset of Playwright's BrowserContext we use (kept small so tests can fake it). */
 export interface LoginContext {
   cookies(urls?: string | string[]): Promise<BrowserCookie[]>;
+  clearCookies(options: { name: string }): Promise<void>;
   newPage(): Promise<{ goto(url: string): Promise<unknown> }>;
   close(): Promise<void>;
   on(event: 'close', listener: () => void): unknown;
@@ -81,13 +82,38 @@ async function runPhase(
     headless,
     executablePath: opts.browserPath,
   });
-  const unregister = onShutdown(() => context.close());
+  // One close shared by shutdown and the normal exit path, and always awaited, so callers
+  // (e.g. the lock release) run only after Chrome has fully exited.
+  let closing: Promise<void> | null = null;
+  const closeContext = () => (closing ??= context.close().catch(() => {}));
+  const unregister = onShutdown(closeContext);
   let closedByUser = false;
   context.on('close', () => {
     closedByUser = true;
   });
 
+  // A Keychain prompt can make the Chrome check slow; run it in the background so it never
+  // stalls polling the browser's own cookie.
+  const external: { cookie: FoundCookie | null } = { cookie: null };
+  let externalPending = false;
+  const pollExternal = () => {
+    if (externalPending) return;
+    externalPending = true;
+    opts
+      .checkExternal()
+      .then((cookie) => {
+        if (cookie) external.cookie = cookie;
+      })
+      .catch(() => {})
+      .finally(() => {
+        externalPending = false;
+      });
+  };
+
   try {
+    // Drop the oauth2-proxy cookie left in the profile by an earlier run, so the cookie we
+    // pick up below is the one the server issues now (the Google session cookies stay).
+    await context.clearCookies({ name: COOKIE_NAME });
     const page = await context.newPage();
     // Navigation goes through Google SSO redirects; failures here are not fatal, we poll cookies.
     page.goto(opts.host).catch(() => {});
@@ -103,15 +129,13 @@ async function runPhase(
       const found = (await context.cookies(opts.host).catch(() => [])).find(
         (c) => c.name === COOKIE_NAME
       );
-      if (found) {
-        return {
-          cookie: toFoundCookie(found, opts.now()),
-          source: headless ? 'headless' : 'interactive',
-        };
+      const cookie = found && toFoundCookie(found, opts.now());
+      if (cookie && isFresh(cookie, opts.now())) {
+        return { cookie, source: headless ? 'headless' : 'interactive' };
       }
 
-      const external = await opts.checkExternal();
-      if (external) return { cookie: external, source: 'external' };
+      pollExternal();
+      if (external.cookie) return { cookie: external.cookie, source: 'external' };
 
       await opts.sleep(opts.pollMs);
     }
@@ -119,7 +143,7 @@ async function runPhase(
     throw new LoginTimeoutError('Login timeout - please try again');
   } finally {
     unregister();
-    if (!closedByUser) await context.close().catch(() => {});
+    await closeContext();
   }
 }
 

@@ -65,4 +65,29 @@ describe('LoginLock', () => {
     assert.deepEqual(lock(2).failureSince(now), { at: now, reason: 'Login timeout' });
     assert.equal(lock(2).failureSince(now + 1), null);
   });
+
+  it('does not delete a fresh lock written by another process during stale takeover', () => {
+    assert.equal(lock(300).tryAcquire(), true); // holder 300 then dies
+    const file = path.join(dir, 'login.lock');
+    let swapped = false;
+    const b = new LoginLock(dir, {
+      pid: 2,
+      now: () => now,
+      isAlive: (pid) => {
+        if (pid === 300 && !swapped) {
+          // Between B reading the stale lock and renaming it, process 1 clears it and
+          // writes a fresh lock of its own.
+          swapped = true;
+          fs.writeFileSync(file, JSON.stringify({ pid: 1, createdAt: now }));
+        }
+        return pid !== 300 && alive.has(pid);
+      },
+    });
+    assert.equal(b.tryAcquire(), false);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf-8')).pid, 1);
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((f) => f.startsWith('login.lock')),
+      ['login.lock']
+    );
+  });
 });

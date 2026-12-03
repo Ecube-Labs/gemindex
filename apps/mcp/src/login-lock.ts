@@ -83,26 +83,59 @@ export class LoginLock {
   tryAcquire(): boolean {
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     for (let attempt = 0; attempt < 2; attempt++) {
+      // Write the content to a private temp file, then hard-link it into place: link() fails
+      // if the lock exists, and a lock never appears empty to other processes.
+      const tmp = `${this.file}.${this.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ pid: this.pid, createdAt: this.now() }), {
+        mode: 0o600,
+      });
       try {
-        const fd = fs.openSync(this.file, 'wx', 0o600);
-        fs.writeSync(fd, JSON.stringify({ pid: this.pid, createdAt: this.now() }));
-        fs.closeSync(fd);
+        fs.linkSync(tmp, this.file);
         this.held = true;
         return true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      } finally {
+        fs.rmSync(tmp, { force: true });
       }
-      if (!this.isStale(this.read())) return false;
-      // Move the stale lock aside atomically so two processes cannot both "clear" it
-      // and then delete each other's fresh lock.
-      const aside = `${this.file}.stale.${this.pid}`;
-      try {
-        fs.renameSync(this.file, aside);
-        fs.rmSync(aside, { force: true });
-      } catch {
-        // Someone else cleared it first; retry the create.
-      }
+      const stale = this.read();
+      if (!this.isStale(stale)) return false;
+      if (!this.clearStale(stale)) return false;
     }
+    return false;
+  }
+
+  /**
+   * Removes the lock file only if it is still the stale lock we inspected. Another process
+   * may have cleared it and written a fresh lock in between; that one is put back untouched.
+   * Returns false when the lock now belongs to someone else.
+   */
+  private clearStale(stale: LockInfo | null): boolean {
+    const aside = `${this.file}.stale.${this.pid}`;
+    try {
+      fs.renameSync(this.file, aside);
+    } catch {
+      return true; // Already cleared by someone else; retry the create.
+    }
+    let moved: LockInfo | null = null;
+    try {
+      moved = JSON.parse(fs.readFileSync(aside, 'utf-8')) as LockInfo;
+    } catch {
+      // Unreadable: locks are written atomically, so this is garbage, i.e. stale.
+    }
+    const same = moved?.pid === stale?.pid && moved?.createdAt === stale?.createdAt;
+    if (same || this.isStale(moved)) {
+      fs.rmSync(aside, { force: true });
+      return true;
+    }
+    // We grabbed someone's fresh lock: restore it without overwriting a newer one.
+    try {
+      fs.linkSync(aside, this.file);
+    } catch {
+      // A newer lock already exists; the fresh one we moved is lost, but its owner still
+      // believes it holds the lock and release() checks the pid, so nothing is deleted.
+    }
+    fs.rmSync(aside, { force: true });
     return false;
   }
 

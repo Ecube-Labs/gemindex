@@ -28,13 +28,17 @@ export async function shutdown(exitCode: number): Promise<never> {
   if (!cleanupRun) {
     firstExitCode = exitCode;
     controller.abort();
-    const steps = [...cleanups].reverse().map((fn) =>
-      Promise.resolve()
-        .then(fn)
-        .catch(() => {})
-    );
+    // Run in reverse registration order, one at a time: the browser registered after the lock
+    // must be fully closed before the lock is released and another process launches it.
+    const steps = (async () => {
+      for (const fn of [...cleanups].reverse()) {
+        await Promise.resolve()
+          .then(fn)
+          .catch(() => {});
+      }
+    })();
     cleanupRun = Promise.race([
-      Promise.all(steps),
+      steps,
       new Promise((resolve) => setTimeout(resolve, CLEANUP_TIMEOUT_MS).unref()),
     ]);
   }

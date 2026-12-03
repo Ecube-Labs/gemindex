@@ -112,8 +112,14 @@ export function decryptValue(
   return value;
 }
 
-/** Picks matching, unexpired rows for `hostname`, latest expiry first. */
+/**
+ * Picks matching, unexpired rows for `hostname`, most specific first: a host-only cookie,
+ * then longer (closer) domains, so a parent-domain `_oauth2_proxy` from another
+ * oauth2-proxy deployment never beats GemIndex's own. Ties go to the latest expiry.
+ */
 export function candidateRows(rows: ChromeCookieRow[], hostname: string, now: number) {
+  const specificity = (hostKey: string) =>
+    hostKey.startsWith('.') ? hostKey.length - 1 : Number.MAX_SAFE_INTEGER;
   return rows
     .filter((row) => hostMatches(row.host_key, hostname))
     .map((row) => ({
@@ -121,7 +127,9 @@ export function candidateRows(rows: ChromeCookieRow[], hostname: string, now: nu
       expires: row.has_expires ? chromeTimeToEpochMs(row.expires_utc) : now + SESSION_COOKIE_TTL_MS,
     }))
     .filter((c) => c.expires > now)
-    .sort((a, b) => b.expires - a.expires);
+    .sort(
+      (a, b) => specificity(b.row.host_key) - specificity(a.row.host_key) || b.expires - a.expires
+    );
 }
 
 export function cookieDbPath(chromeDir: string, profile: string): string | null {
@@ -169,7 +177,12 @@ function getKey(exec: ExecFn): Promise<Buffer | null> {
     KEYCHAIN_TIMEOUT_MS
   )
     .then((out) => (out.trim() ? deriveKey(out.trim()) : null))
-    .catch(() => null);
+    .catch((error: NodeJS.ErrnoException & { killed?: boolean }) => {
+      // A timeout (prompt left unanswered) is not a denial: ask again on a later poll.
+      // An explicit denial or missing item stays cached so we do not prompt repeatedly.
+      if (error.killed) keyPromise = null;
+      return null;
+    });
   return keyPromise;
 }
 

@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { type AuthDeps, ensureAuthenticated, resolveCookie, sourceMessage } from './auth.js';
+import {
+  type AuthDeps,
+  defaultAuthDeps,
+  ensureAuthenticated,
+  resolveCookie,
+  sourceMessage,
+} from './auth.js';
 import { LoginTimeoutError } from './browser-login.js';
 import { CookieStore, type FoundCookie } from './cookie-store.js';
 import { LoginLock } from './login-lock.js';
@@ -245,6 +251,30 @@ describe('resolveCookie', () => {
         logs.some((l) => l.includes('no valid cookie in chrome profile "Default" or cache'))
       );
       assert.ok(logs.includes(sourceMessage('interactive')));
+    });
+  });
+
+  describe('edge cases from review', () => {
+    it('does not open a window when a failure lands between its check and tryAcquire', async () => {
+      const other = otherProcessHoldsLock();
+      const real = deps.lock.failureSince.bind(deps.lock);
+      let calls = 0;
+      // The loop's own check misses the failure; it is recorded right after.
+      deps.lock.failureSince = (since) => (++calls === 1 ? null : real(since));
+      onSleep = () => {
+        other.recordFailure('Login timeout - please try again');
+        other.release();
+      };
+      await assert.rejects(resolveCookie(HOST, deps), /Login failed in another/);
+      assert.equal(browserCalls, 0);
+      assert.equal(fs.existsSync(path.join(dir, 'login.lock')), false);
+    });
+
+    it('--clear (forceLogin) skips the Chrome source for the run', async () => {
+      const forced = defaultAuthDeps({ configDir: dir, forceLogin: true });
+      assert.equal(await forced.readChrome(HOST), null);
+      assert.equal(forced.chromeProfile, undefined);
+      assert.equal(defaultAuthDeps({ configDir: dir }).chromeProfile, 'Default');
     });
   });
 });

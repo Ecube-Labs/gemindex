@@ -18,6 +18,7 @@ interface FakeContext extends LoginContext {
   /** Seconds of polling after which the cookie appears; Infinity = never. */
   cookieAfterPolls: number;
   polls: number;
+  cleared: string[];
   closeByUser(): void;
 }
 
@@ -28,6 +29,7 @@ describe('browserLogin', () => {
   let external: FoundCookie | null;
   let launches: Parameters<LaunchFn>[0][];
   let onSleep: () => void;
+  let cookieExpiresSec: number;
 
   const launch: LaunchFn = async (opts) => {
     launches.push(opts);
@@ -37,11 +39,19 @@ describe('browserLogin', () => {
       closed: false,
       cookieAfterPolls: opts.headless ? plan.headless : plan.interactive,
       polls: 0,
+      cleared: [],
+      async clearCookies({ name }) {
+        ctx.cleared.push(name);
+      },
       async cookies() {
         ctx.polls++;
         const cookies: BrowserCookie[] = [];
         if (ctx.polls > ctx.cookieAfterPolls) {
-          cookies.push({ name: '_oauth2_proxy', value: `cookie-${ctx.headless}`, expires: 2e9 });
+          cookies.push({
+            name: '_oauth2_proxy',
+            value: `cookie-${ctx.headless}`,
+            expires: cookieExpiresSec,
+          });
         }
         return cookies;
       },
@@ -88,6 +98,7 @@ describe('browserLogin', () => {
     launches = [];
     external = null;
     onSleep = () => {};
+    cookieExpiresSec = 2e9;
     plan = { headless: Infinity, interactive: Infinity };
   });
 
@@ -149,5 +160,17 @@ describe('browserLogin', () => {
     };
     await assert.rejects(run({ signal: controller.signal }), /aborted/);
     assert.ok(contexts.every((c) => c.closed));
+  });
+
+  it('drops the old oauth2-proxy cookie from the profile before navigating', async () => {
+    plan.headless = 0;
+    await run();
+    assert.deepEqual(contexts[0]?.cleared, ['_oauth2_proxy']);
+  });
+
+  it('ignores a cookie that is about to expire and keeps waiting', async () => {
+    plan.headless = 0;
+    cookieExpiresSec = 30; // now is 0 ms, so this expires within the 60 s safety margin
+    await assert.rejects(run(), LoginTimeoutError);
   });
 });

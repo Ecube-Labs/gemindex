@@ -142,7 +142,23 @@ describe('readChromeCookie', () => {
     assert.deepEqual(calls, ['sqlite3']);
   });
 
-  it('prefers the cookie with the latest expiry', async () => {
+  it('prefers the most specific domain over a later-expiring parent-domain cookie', async () => {
+    const rows = [
+      row({
+        host_key: '.example.com',
+        expires_utc: epochMsToChromeTime(NOW + 7 * DAY),
+        encrypted_hex: encrypt('other-app', '.example.com', 24),
+      }),
+      row({
+        host_key: 'gemindex.example.com',
+        expires_utc: epochMsToChromeTime(NOW + DAY),
+        encrypted_hex: encrypt('gemindex', 'gemindex.example.com', 24),
+      }),
+    ];
+    assert.equal((await read(fakeExec(rows)))?.value, 'gemindex');
+  });
+
+  it('breaks ties on the same domain by latest expiry', async () => {
     const rows = [
       row({
         host_key: '.example.com',
@@ -150,12 +166,22 @@ describe('readChromeCookie', () => {
         encrypted_hex: encrypt('older', '.example.com', 24),
       }),
       row({
-        host_key: 'gemindex.example.com',
+        host_key: '.example.com',
         expires_utc: epochMsToChromeTime(NOW + 3 * DAY),
-        encrypted_hex: encrypt('newer', 'gemindex.example.com', 24),
+        encrypted_hex: encrypt('newer', '.example.com', 24),
       }),
     ];
     assert.equal((await read(fakeExec(rows)))?.value, 'newer');
+  });
+
+  it('asks the Keychain again after an unanswered (timed-out) prompt', async () => {
+    let attempts = 0;
+    const exec = fakeExec([row({ host_key: '.example.com' })], () => {
+      if (++attempts === 1) throw Object.assign(new Error('timeout'), { killed: true });
+      return PASSWORD;
+    });
+    assert.equal(await read(exec), null);
+    assert.equal((await read(exec))?.value, 'cookie-value');
   });
 
   it('returns null when Keychain access is denied', async () => {
