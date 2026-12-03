@@ -18,7 +18,11 @@ export function onShutdown(fn: Cleanup): () => void {
   return () => cleanups.delete(fn);
 }
 
-const CLEANUP_TIMEOUT_MS = 10_000;
+/**
+ * Upper bound for all cleanups. It covers a browser launch in progress (capped at 20 s in
+ * browser-login.ts) plus closing it, so the browser is closed by us rather than killed.
+ */
+const CLEANUP_TIMEOUT_MS = 30_000;
 
 /**
  * Runs every cleanup once, then exits. Later calls (e.g. the auth error raised because the

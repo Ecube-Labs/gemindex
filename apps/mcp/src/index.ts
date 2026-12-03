@@ -107,20 +107,26 @@ async function main(): Promise<void> {
 
   installShutdownHandlers();
 
-  const rejectedValue = clear ? clearCookie(host) : undefined;
+  // Values the server is known to refuse: never accepted again from any source this run.
+  const rejectedValues: string[] = [];
+  if (clear) {
+    const cleared = clearCookie(host);
+    if (cleared) rejectedValues.push(cleared);
+  }
+  const authOptions = {
+    browserPath,
+    chromeProfile,
+    useChromeCookies,
+    forceLogin: clear,
+    rejectedValues,
+  };
 
   try {
     let cookie: string | undefined;
 
     if (!noAuth) {
       // Ensure we have valid OAuth cookie
-      cookie = await ensureAuthenticated(host, {
-        browserPath,
-        chromeProfile,
-        useChromeCookies,
-        forceLogin: clear,
-        rejectedValue,
-      });
+      cookie = await ensureAuthenticated(host, authOptions);
     } else {
       console.error('Skipping OAuth authentication');
     }
@@ -129,17 +135,14 @@ async function main(): Promise<void> {
     try {
       await startProxy(host, cookie);
     } catch (error) {
-      if (!(error instanceof AuthRejectedError) || noAuth) throw error;
+      if (!(error instanceof AuthRejectedError) || !cookie) throw error;
       // The cookie is unexpired but the server refused it (revoked session, rotated secret).
-      // Resolve again, never accepting that same value from any source. The cache is not
-      // cleared here: another process may already have replaced it with a good cookie.
+      // Resolve again with the same options (so `--clear` still skips Chrome), refusing every
+      // value rejected so far from any source, the browser included. The cache is not cleared
+      // here: another process may already have replaced it with a good cookie.
       console.error('[gemindex-mcp] upstream rejected the cookie; getting a new one');
-      cookie = await ensureAuthenticated(host, {
-        browserPath,
-        chromeProfile,
-        useChromeCookies,
-        rejectedValue: cookie,
-      });
+      rejectedValues.push(cookie);
+      cookie = await ensureAuthenticated(host, authOptions);
       await startProxy(host, cookie);
     }
   } catch (error) {

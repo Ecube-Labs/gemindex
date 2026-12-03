@@ -63,6 +63,7 @@ describe('resolveCookie', () => {
         onSleep();
       },
       log: (m) => logs.push(m),
+      rejectedValues: [],
       pollMs: 1000,
       chromePollMs: 5000,
       waitTimeoutMs: 60_000,
@@ -164,7 +165,7 @@ describe('resolveCookie', () => {
       deps.browserLogin = async ({ checkExternal }) => {
         browserCalls++;
         for (let i = 0; i < 20; i++) {
-          await checkExternal();
+          await checkExternal(new AbortController().signal);
           now += 1000;
         }
         return { cookie: fresh('from-browser'), source: 'interactive' };
@@ -179,7 +180,7 @@ describe('resolveCookie', () => {
         browserCalls++;
         chromeCookie = fresh('chrome-later');
         now += 10_000;
-        const cookie = await checkExternal();
+        const cookie = await checkExternal(new AbortController().signal);
         assert.equal(cookie?.value, 'chrome-later');
         return { cookie: cookie!, source: 'external' };
       };
@@ -312,7 +313,7 @@ describe('resolveCookie', () => {
   });
 
   it('never accepts the cookie --clear just removed, from any source', async () => {
-    deps.rejectedValue = 'bad';
+    deps.rejectedValues = ['bad'];
     chromeCookie = fresh('bad'); // Chrome still has it
     let polls = 0;
     deps.browserLogin = async ({ checkExternal }) => {
@@ -320,13 +321,51 @@ describe('resolveCookie', () => {
       // Another process puts the bad cookie back in the cache meanwhile.
       new CookieStore(dir).save(HOST, fresh('bad'));
       now += 10_000;
-      assert.equal(await checkExternal(), null);
+      assert.equal(await checkExternal(new AbortController().signal), null);
       polls++;
       return { cookie: fresh('good'), source: 'interactive' };
     };
     const result = await resolveCookie(HOST, deps);
     assert.equal(result.cookie.value, 'good');
     assert.equal(polls, 1);
+  });
+
+  it('tells the browser login to refuse every rejected value', async () => {
+    deps.rejectedValues = ['cleared', 'refused-by-server'];
+    let accept: ((value: string) => boolean) | undefined;
+    deps.browserLogin = async (opts) => {
+      accept = opts.accept;
+      return { cookie: fresh('good'), source: 'interactive' };
+    };
+    await resolveCookie(HOST, deps);
+    assert.equal(accept?.('cleared'), false);
+    assert.equal(accept?.('refused-by-server'), false);
+    assert.equal(accept?.('good'), true);
+  });
+
+  it('does not save a Chrome cookie whose read was cancelled', async () => {
+    chromeCookie = fresh('late-chrome');
+    deps.browserLogin = async ({ checkExternal }) => {
+      now += 10_000; // past the Chrome throttle, so this poll really reads Chrome
+      const cancelled = new AbortController();
+      cancelled.abort();
+      assert.equal(await checkExternal(cancelled.signal), null);
+      assert.equal(chromeReads, 1);
+      return { cookie: fresh('from-browser'), source: 'headless' };
+    };
+    // The first holder check reads Chrome too; make that miss so the browser path runs.
+    let first = true;
+    const read = deps.readChrome;
+    deps.readChrome = async (host, signal) => {
+      if (first) {
+        first = false;
+        return null;
+      }
+      return read(host, signal);
+    };
+    const result = await resolveCookie(HOST, deps);
+    assert.equal(result.cookie.value, 'from-browser');
+    assert.equal(new CookieStore(dir).load(HOST, now)?.value, 'from-browser');
   });
 
   it('ignores a login failure recorded for another host', async () => {

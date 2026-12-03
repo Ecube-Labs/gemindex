@@ -17,6 +17,8 @@ export class AuthRejectedError extends Error {}
 export function isAuthRejection(response: Response): boolean {
   if (response.status === 401 || response.status === 403) return true;
   if (response.status >= 300 && response.status < 400) return true;
+  // A 5xx HTML page is a gateway error, not a sign-in page: report it as is.
+  if (!response.ok) return false;
   return (response.headers.get('content-type') ?? '').includes('text/html');
 }
 

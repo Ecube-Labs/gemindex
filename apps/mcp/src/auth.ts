@@ -30,8 +30,11 @@ export interface AuthOptions {
    * skipped for this run, so a cookie the server rejects is not simply picked up again.
    */
   forceLogin?: boolean;
-  /** Cookie value `--clear` just removed; never accept it again during this run. */
-  rejectedValue?: string;
+  /**
+   * Cookie values known to be bad (the one `--clear` removed, ones the server refused);
+   * never accepted again from any source during this run.
+   */
+  rejectedValues?: string[];
   configDir?: string;
 }
 
@@ -40,9 +43,9 @@ export type CookieSource = 'chrome' | 'cache' | 'headless' | 'interactive' | 'ex
 export interface AuthDeps {
   store: CookieStore;
   lock: LoginLock;
-  readChrome: (host: string) => Promise<FoundCookie | null>;
+  readChrome: (host: string, signal?: AbortSignal) => Promise<FoundCookie | null>;
   browserLogin: (
-    options: Pick<BrowserLoginOptions, 'host' | 'checkExternal' | 'signal'>
+    options: Pick<BrowserLoginOptions, 'host' | 'checkExternal' | 'accept' | 'signal'>
   ) => Promise<{ cookie: FoundCookie; source: CookieSource }>;
   signal?: AbortSignal;
   now: () => number;
@@ -50,8 +53,8 @@ export interface AuthDeps {
   log: (message: string) => void;
   /** Chrome profile being read, for log lines; undefined when Chrome cookies are disabled. */
   chromeProfile?: string;
-  /** A cookie value known to be bad (cleared by `--clear`); skipped wherever it shows up. */
-  rejectedValue?: string;
+  /** Cookie values known to be bad; skipped wherever they show up, the browser included. */
+  rejectedValues: string[];
   /** How often waiting processes poll for a cookie. */
   pollMs: number;
   /** Chrome DB reads are heavier (file copy + sqlite3); do them at most this often while waiting. */
@@ -68,7 +71,9 @@ export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
   return {
     store: new CookieStore(configDir),
     lock: new LoginLock(configDir),
-    readChrome: !useChrome ? async () => null : (host) => readChromeCookie(host, { profile, log }),
+    readChrome: !useChrome
+      ? async () => null
+      : (host, signal) => readChromeCookie(host, { profile, log, signal }),
     browserLogin: (opts) =>
       browserLogin({
         ...opts,
@@ -81,7 +86,7 @@ export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log,
     chromeProfile: useChrome ? profile : undefined,
-    rejectedValue: options.rejectedValue,
+    rejectedValues: options.rejectedValues ?? [],
     pollMs: 1000,
     chromePollMs: 5000,
     waitTimeoutMs: 15 * 60 * 1000,
@@ -89,7 +94,7 @@ export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
 }
 
 const usable = (cookie: FoundCookie | null | undefined, deps: AuthDeps, now: number) =>
-  isFresh(cookie, now) && cookie.value !== deps.rejectedValue;
+  isFresh(cookie, now) && !deps.rejectedValues.includes(cookie.value);
 
 function readCache(host: string, deps: AuthDeps) {
   const now = deps.now();
@@ -104,14 +109,18 @@ function readCache(host: string, deps: AuthDeps) {
  */
 function holderSources(host: string, deps: AuthDeps) {
   let lastChromeCheck = -Infinity;
-  return async (): Promise<{ cookie: FoundCookie; source: CookieSource } | null> => {
+  return async (
+    signal?: AbortSignal
+  ): Promise<{ cookie: FoundCookie; source: CookieSource } | null> => {
     const cached = readCache(host, deps);
     if (cached) return cached;
     const now = deps.now();
     if (now - lastChromeCheck < deps.chromePollMs) return null;
     lastChromeCheck = now;
-    const chrome = await deps.readChrome(host);
-    if (!usable(chrome, deps, now)) return null;
+    const chrome = await deps.readChrome(host, signal);
+    // A read cancelled because the browser login already finished must not overwrite the
+    // cookie that login just saved.
+    if (signal?.aborted || !usable(chrome, deps, now)) return null;
     deps.store.save(host, chrome!);
     return { cookie: chrome!, source: 'chrome' };
   };
@@ -172,7 +181,8 @@ export async function resolveCookie(
         const result = await deps.browserLogin({
           host,
           signal: deps.signal,
-          checkExternal: async () => (await check())?.cookie ?? null,
+          checkExternal: async (signal) => (await check(signal))?.cookie ?? null,
+          accept: (value) => !deps.rejectedValues.includes(value),
         });
         deps.store.save(host, result.cookie);
         return result;

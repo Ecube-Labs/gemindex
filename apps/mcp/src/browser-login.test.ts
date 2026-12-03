@@ -184,4 +184,55 @@ describe('browserLogin', () => {
     assert.equal(contexts.length, 1);
     assert.equal(contexts[0]?.closed, true);
   });
+
+  it('cancels and waits for a Chrome read still running before it returns', async () => {
+    plan.headless = 2;
+    let seenSignal: AbortSignal | undefined;
+    let finished = false;
+    const result = await run({
+      checkExternal: (signal) => {
+        seenSignal = signal;
+        // A slow read (e.g. a Keychain prompt) that only ends when cancelled.
+        return new Promise((resolve) =>
+          signal.addEventListener('abort', () =>
+            setTimeout(() => {
+              finished = true;
+              resolve({ value: 'late-chrome', expires: 2e12 });
+            }, 5)
+          )
+        );
+      },
+    });
+    assert.equal(result.source, 'headless');
+    assert.equal(seenSignal?.aborted, true);
+    assert.equal(finished, true, 'the read finished before browserLogin returned');
+  });
+
+  it('ignores a browser cookie the server already rejected', async () => {
+    plan.headless = 0;
+    plan.interactive = 0;
+    const result = await run({
+      accept: (value) => value !== 'cookie-true',
+      headlessTimeoutMs: 2000,
+    });
+    assert.equal(result.cookie.value, 'cookie-false');
+    assert.equal(result.source, 'interactive');
+  });
+
+  it('reads the cookie the browser would send to the MCP endpoint', async () => {
+    plan.headless = 0;
+    const urls: unknown[] = [];
+    await run({
+      launch: async (opts) => {
+        const ctx = await launch(opts);
+        const cookies = ctx.cookies.bind(ctx);
+        ctx.cookies = async (url) => {
+          urls.push(url);
+          return cookies(url);
+        };
+        return ctx;
+      },
+    });
+    assert.deepEqual(urls, [`${HOST}/mcp`]);
+  });
 });

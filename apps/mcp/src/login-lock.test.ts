@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { LoginLock } from './login-lock.js';
+import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
+import { guardPath, LoginLock } from './login-lock.js';
+
+const LOCK_MODULE = fileURLToPath(new URL('./login-lock.ts', import.meta.url));
 
 describe('LoginLock', () => {
   let dir: string;
@@ -100,22 +104,39 @@ describe('LoginLock', () => {
     assert.equal(lock(2).tryAcquire(), false);
   });
 
-  it('does not touch a stale lock while another process is mid-takeover', () => {
+  it('does not touch a stale lock while another process holds its takeover guard', () => {
     assert.equal(lock(300).tryAcquire(), true); // holder 300 then dies
-    const takeover = path.join(dir, 'login.lock.takeover');
-    fs.writeFileSync(takeover, JSON.stringify({ pid: 1, createdAt: now }));
+    const file = path.join(dir, 'login.lock');
+    const guard = guardPath(file, fs.readFileSync(file, 'utf-8'));
+    fs.writeFileSync(guard, JSON.stringify({ pid: 1, createdAt: now }));
     assert.equal(lock(2).tryAcquire(), false);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'login.lock'), 'utf-8')).pid, 300);
-    assert.equal(fs.existsSync(takeover), true);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf-8')).pid, 300);
+    assert.equal(fs.existsSync(guard), true);
   });
 
-  it('clears a takeover lock abandoned by a dead process, then takes over', () => {
+  it('recovers a takeover guard abandoned by a dead process and takes over', () => {
     assert.equal(lock(300).tryAcquire(), true);
-    const takeover = path.join(dir, 'login.lock.takeover');
-    fs.writeFileSync(takeover, JSON.stringify({ pid: 301, createdAt: now }));
-    assert.equal(lock(2).tryAcquire(), false); // clears the abandoned takeover
-    assert.equal(fs.existsSync(takeover), false);
+    const file = path.join(dir, 'login.lock');
+    const guard = guardPath(file, fs.readFileSync(file, 'utf-8'));
+    fs.writeFileSync(guard, JSON.stringify({ pid: 301, createdAt: now }));
     assert.equal(lock(2).tryAcquire(), true);
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((f) => f.startsWith('login.lock')),
+      ['login.lock']
+    );
+  });
+
+  it('a guard for an older lock content never removes the lock that replaced it', () => {
+    assert.equal(lock(300).tryAcquire(), true);
+    const file = path.join(dir, 'login.lock');
+    const oldRaw = fs.readFileSync(file, 'utf-8');
+    alive.delete(300);
+    assert.equal(lock(1).tryAcquire(), true); // 1 took over; the lock now has new content
+    // A slow remover that read the old content holds the old content's guard: it must not
+    // be able to remove the new lock (the guard names differ, and the content check fails).
+    fs.writeFileSync(guardPath(file, oldRaw), JSON.stringify({ pid: 2, createdAt: now }));
+    assert.equal(lock(2).tryAcquire(), false);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf-8')).pid, 1);
   });
 
   it('only one of several processes wins a stale-lock takeover', () => {
@@ -127,5 +148,64 @@ describe('LoginLock', () => {
       fs.readdirSync(dir).filter((f) => f.startsWith('login.lock')),
       ['login.lock']
     );
+  });
+
+  it('never has two holders when real processes race over stale locks and abandoned guards', async () => {
+    // Each process loops: take the lock, mark entry/exit in a log, release; and often leave
+    // a stale lock (dead pid), sometimes with an abandoned takeover guard, to force the
+    // takeover and guard-recovery paths to race each other.
+    const script = path.join(dir, 'contend.mts');
+    fs.writeFileSync(
+      script,
+      `
+import fs from 'fs';
+import { guardPath, LoginLock } from ${JSON.stringify(LOCK_MODULE)};
+const dir = process.argv[2];
+const lockDir = dir + '/locks';
+const lock = new LoginLock(lockDir);
+const end = Date.now() + 1500;
+while (Date.now() < end) {
+  if (!lock.tryAcquire()) continue;
+  fs.appendFileSync(dir + '/log', 'in\\n');
+  const until = Date.now() + 1;
+  while (Date.now() < until) {}
+  fs.appendFileSync(dir + '/log', 'out\\n');
+  lock.release();
+  if (Math.random() < 0.5) {
+    const raw = JSON.stringify({ pid: 999999, createdAt: Date.now(), n: Math.random() });
+    try {
+      fs.writeFileSync(lockDir + '/login.lock', raw, { flag: 'wx' });
+      if (Math.random() < 0.5) {
+        fs.writeFileSync(guardPath(lockDir + '/login.lock', raw), JSON.stringify({ pid: 999998, createdAt: Date.now() }), { flag: 'wx' });
+      }
+    } catch {}
+  }
+}
+`
+    );
+    fs.mkdirSync(path.join(dir, 'locks'));
+    fs.writeFileSync(path.join(dir, 'log'), '');
+    const runs = Array.from({ length: 8 }, () =>
+      new Promise<number>((resolve) => {
+        const child = spawn(process.execPath, ['--import', 'tsx', script, dir], {
+          stdio: 'inherit',
+        });
+        child.on('exit', (code) => resolve(code ?? 1));
+      })
+    );
+    assert.deepEqual(await Promise.all(runs), Array(8).fill(0));
+
+    let depth = 0;
+    let acquisitions = 0;
+    for (const line of fs.readFileSync(path.join(dir, 'log'), 'utf-8').split('\n')) {
+      if (line === 'in') {
+        depth += 1;
+        acquisitions += 1;
+        assert.equal(depth, 1, 'two processes held the lock at once');
+      } else if (line === 'out') {
+        depth -= 1;
+      }
+    }
+    assert.ok(acquisitions > 20, `only ${acquisitions} acquisitions`);
   });
 });

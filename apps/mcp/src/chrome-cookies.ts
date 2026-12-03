@@ -13,6 +13,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { onShutdown } from './shutdown.js';
 import { COOKIE_NAME, type FoundCookie, isFresh } from './cookie-store.js';
 
 export const DEFAULT_CHROME_PROFILE = 'Default';
@@ -47,7 +48,12 @@ export interface ChromeCookieRow {
   top_frame_site_key?: string | null;
 }
 
-export type ExecFn = (file: string, args: string[], timeoutMs: number) => Promise<string>;
+export type ExecFn = (
+  file: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal
+) => Promise<string>;
 
 export interface ChromeCookieOptions {
   profile?: string;
@@ -56,11 +62,13 @@ export interface ChromeCookieOptions {
   exec?: ExecFn;
   now?: () => number;
   log?: (message: string) => void;
+  /** Kills a running sqlite3 / Keychain lookup (the login lock is about to be released). */
+  signal?: AbortSignal;
 }
 
-const defaultExec: ExecFn = (file, args, timeoutMs) =>
+const defaultExec: ExecFn = (file, args, timeoutMs, signal) =>
   new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) =>
+    execFile(file, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024, signal }, (err, stdout) =>
       err ? reject(err) : resolve(stdout)
     );
   });
@@ -161,8 +169,15 @@ export function cookieDbPath(chromeDir: string, profile: string): string | null 
   return null;
 }
 
-async function queryRows(dbPath: string, exec: ExecFn): Promise<ChromeCookieRow[]> {
+async function queryRows(
+  dbPath: string,
+  exec: ExecFn,
+  signal?: AbortSignal
+): Promise<ChromeCookieRow[]> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemindex-cookies-'));
+  // The copy holds every Chrome cookie; remove it even if the process exits mid-query.
+  const removeCopy = () => fs.rmSync(tmpDir, { recursive: true, force: true });
+  const unregister = onShutdown(removeCopy);
   try {
     const copy = path.join(tmpDir, 'Cookies');
     fs.copyFileSync(dbPath, copy);
@@ -175,7 +190,8 @@ async function queryRows(dbPath: string, exec: ExecFn): Promise<ChromeCookieRow[
     const columns = await exec(
       '/usr/bin/sqlite3',
       [copy, "SELECT name FROM pragma_table_info('cookies')"],
-      10_000
+      10_000,
+      signal
     );
     const partitionColumn = columns.split('\n').some((c) => c.trim() === 'top_frame_site_key')
       ? ', top_frame_site_key'
@@ -185,10 +201,11 @@ async function queryRows(dbPath: string, exec: ExecFn): Promise<ChromeCookieRow[
       `hex(encrypted_value) AS encrypted_hex, path, is_secure${partitionColumn}, ` +
       "(SELECT value FROM meta WHERE key = 'version') AS db_version " +
       `FROM cookies WHERE name = '${COOKIE_NAME}'`;
-    const out = await exec('/usr/bin/sqlite3', ['-json', copy, sql], 10_000);
+    const out = await exec('/usr/bin/sqlite3', ['-json', copy, sql], 10_000, signal);
     return out.trim() ? (JSON.parse(out) as ChromeCookieRow[]) : [];
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    removeCopy();
+    unregister();
   }
 }
 
@@ -206,7 +223,7 @@ export function resetKeychainCache(): void {
   keyRetryAt = 0;
 }
 
-function getKey(exec: ExecFn, now: number): Promise<Buffer | null> {
+function getKey(exec: ExecFn, now: number, signal?: AbortSignal): Promise<Buffer | null> {
   if (keyRetryAt && now >= keyRetryAt) {
     keyPromise = null;
     keyRetryAt = 0;
@@ -214,10 +231,16 @@ function getKey(exec: ExecFn, now: number): Promise<Buffer | null> {
   keyPromise ??= exec(
     '/usr/bin/security',
     ['find-generic-password', '-w', '-s', 'Chrome Safe Storage', '-a', 'Chrome'],
-    KEYCHAIN_TIMEOUT_MS
+    KEYCHAIN_TIMEOUT_MS,
+    signal
   )
     .then((out) => (out.trim() ? deriveKey(out.trim()) : null))
     .catch((error: NodeJS.ErrnoException & { killed?: boolean }) => {
+      // Cancelled because the login ended: nothing was answered, so do not cache anything.
+      if (signal?.aborted) {
+        keyPromise = null;
+        return null;
+      }
       // A timeout (prompt left unanswered) is not a denial: ask again on a later poll.
       // An explicit denial or missing item stays cached so we do not prompt repeatedly.
       if (error.killed) keyRetryAt = now + KEYCHAIN_RETRY_AFTER_TIMEOUT_MS;
@@ -241,6 +264,7 @@ export async function readChromeCookie(
     exec = defaultExec,
     now = Date.now,
     log = () => {},
+    signal,
   } = options;
 
   if (platform !== 'darwin') return null;
@@ -251,15 +275,15 @@ export async function readChromeCookie(
     const dbPath = cookieDbPath(chromeDir, profile);
     if (!dbPath) return null;
 
-    const candidates = candidateRows(await queryRows(dbPath, exec), requestUrl, now());
-    if (candidates.length === 0) return null;
+    const candidates = candidateRows(await queryRows(dbPath, exec, signal), requestUrl, now());
+    if (candidates.length === 0 || signal?.aborted) return null;
 
     for (const { row, expires } of candidates) {
       let value = row.value;
       if (row.encrypted_hex) {
         // Only touch the Keychain once we know there is a cookie worth decrypting.
-        const key = await getKey(exec, now());
-        if (!key) return null;
+        const key = await getKey(exec, now(), signal);
+        if (!key || signal?.aborted) return null;
         try {
           value = decryptValue(
             Buffer.from(row.encrypted_hex, 'hex'),

@@ -34,8 +34,14 @@ export interface BrowserLoginOptions {
   host: string;
   profileDir: string;
   browserPath?: string;
-  /** Called every poll; returns a cookie another source (another process, Chrome) produced. */
-  checkExternal: () => Promise<FoundCookie | null>;
+  /**
+   * Called every poll; returns a cookie another source (another process, Chrome) produced.
+   * `signal` aborts when the phase ends; the phase waits for the call before returning, so a
+   * Chrome read (and its Keychain prompt) never outlives the login lock.
+   */
+  checkExternal: (signal: AbortSignal) => Promise<FoundCookie | null>;
+  /** Returns false for a cookie value the server already rejected; such a cookie is ignored. */
+  accept?: (value: string) => boolean;
   signal?: AbortSignal;
   launch?: LaunchFn;
   headlessTimeoutMs?: number;
@@ -51,12 +57,18 @@ export type BrowserLoginSource = 'headless' | 'interactive' | 'external';
 export class LoginTimeoutError extends Error {}
 
 const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+/**
+ * A launch that takes longer fails instead of hanging. Kept well under the shutdown budget
+ * (shutdown.ts), so a shutdown during launch can still wait for it and close the browser.
+ */
+export const LAUNCH_TIMEOUT_MS = 20_000;
 
 const defaultLaunch: LaunchFn = async ({ userDataDir, headless, executablePath }) => {
   const { chromium } = await import('playwright');
   return chromium.launchPersistentContext(userDataDir, {
     headless,
     executablePath,
+    timeout: LAUNCH_TIMEOUT_MS,
     // Our shutdown handler owns signals and closes the browser gracefully; Playwright's own
     // handlers would race it and could force-kill Chrome (leaving its code_sign_clone).
     handleSIGINT: false,
@@ -116,18 +128,17 @@ async function runPhase(
   // A Keychain prompt can make the Chrome check slow; run it in the background so it never
   // stalls polling the browser's own cookie.
   const external: { cookie: FoundCookie | null } = { cookie: null };
-  let externalPending = false;
+  const externalAbort = new AbortController();
+  let externalPending: Promise<void> | null = null;
   const pollExternal = () => {
-    if (externalPending) return;
-    externalPending = true;
-    opts
-      .checkExternal()
+    externalPending ??= opts
+      .checkExternal(externalAbort.signal)
       .then((cookie) => {
-        if (cookie) external.cookie = cookie;
+        if (cookie && !externalAbort.signal.aborted) external.cookie = cookie;
       })
       .catch(() => {})
       .finally(() => {
-        externalPending = false;
+        externalPending = null;
       });
   };
 
@@ -147,11 +158,13 @@ async function runPhase(
         throw new LoginTimeoutError('Login window was closed before login completed');
       }
 
-      const found = (await context.cookies(opts.host).catch(() => [])).find(
+      // Ask for the cookies the browser would send to the MCP endpoint itself (domain,
+      // path and Secure all checked), which is where the proxy sends this cookie.
+      const found = (await context.cookies(`${opts.host}/mcp`).catch(() => [])).find(
         (c) => c.name === COOKIE_NAME
       );
       const cookie = found && toFoundCookie(found, opts.now());
-      if (cookie && isFresh(cookie, opts.now())) {
+      if (cookie && isFresh(cookie, opts.now()) && (opts.accept?.(cookie.value) ?? true)) {
         return { cookie, source: headless ? 'headless' : 'interactive' };
       }
 
@@ -163,8 +176,11 @@ async function runPhase(
     if (headless) return null;
     throw new LoginTimeoutError('Login timeout - please try again');
   } finally {
+    // Cancel and wait for a Chrome read still running, so it cannot prompt the Keychain or
+    // save a late cookie after we return (and the caller releases the lock).
+    externalAbort.abort();
     // Close first, then unregister: a shutdown arriving mid-close must still wait for it.
-    await closeContext();
+    await Promise.all([externalPending, closeContext()]);
     unregister();
   }
 }

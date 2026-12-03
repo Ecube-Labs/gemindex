@@ -20,6 +20,11 @@ describe('isAuthRejection', () => {
     assert.equal(isAuthRejection(res(200, 'text/event-stream')), false);
     assert.equal(isAuthRejection(res(202, '')), false);
   });
+
+  it('reports a gateway error page as an error, not as a rejected cookie', () => {
+    assert.equal(isAuthRejection(res(502, 'text/html')), false);
+    assert.equal(isAuthRejection(res(503, 'text/html; charset=utf-8')), false);
+  });
 });
 
 describe('startProxy against oauth2-proxy', () => {
