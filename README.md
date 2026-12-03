@@ -252,7 +252,7 @@ For environments behind OAuth2 Proxy (e.g., Google SSO), use the `@gemindex/mcp`
 3. **Headless re-login**: a headless browser on the dedicated profile `~/.gemindex/browser-profile`. That profile keeps the Google SSO session from your last login, so the cookie usually refreshes without a window.
 4. **Login window**: a visible browser on the same dedicated profile. Complete the Google SSO login there.
 
-The cookie is then cached and sent with every proxied MCP request.
+The cookie is then cached and sent with every proxied MCP request. If the server rejects an unexpired cookie (for example a revoked session), the CLI goes through the steps again on startup and never reuses the rejected value.
 
 Every Claude/Codex session starts its own `gemindex-mcp`, so steps 2–4 are single-flight. They run only when the cache is missing or expired, and only in the process holding `~/.gemindex/login.lock`. The others wait and use the cookie as soon as it lands in the cache. A login window also closes on its own when the cookie shows up in the cache or in Chrome. On SIGINT/SIGTERM or when the MCP client exits, the browser is closed cleanly.
 

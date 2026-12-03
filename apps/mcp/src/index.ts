@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { startProxy } from './proxy.js';
+import { AuthRejectedError, startProxy } from './proxy.js';
 import { ensureAuthenticated, clearCookie } from './auth.js';
 import { installShutdownHandlers, shutdown } from './shutdown.js';
 
@@ -126,7 +126,22 @@ async function main(): Promise<void> {
     }
 
     // Start MCP proxy server (stdio)
-    await startProxy(host, cookie);
+    try {
+      await startProxy(host, cookie);
+    } catch (error) {
+      if (!(error instanceof AuthRejectedError) || noAuth) throw error;
+      // The cookie is unexpired but the server refused it (revoked session, rotated secret).
+      // Resolve again, never accepting that same value from any source. The cache is not
+      // cleared here: another process may already have replaced it with a good cookie.
+      console.error('[gemindex-mcp] upstream rejected the cookie; getting a new one');
+      cookie = await ensureAuthenticated(host, {
+        browserPath,
+        chromeProfile,
+        useChromeCookies,
+        rejectedValue: cookie,
+      });
+      await startProxy(host, cookie);
+    }
   } catch (error) {
     console.error(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
     await shutdown(1);

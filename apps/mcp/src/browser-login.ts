@@ -54,7 +54,15 @@ const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 const defaultLaunch: LaunchFn = async ({ userDataDir, headless, executablePath }) => {
   const { chromium } = await import('playwright');
-  return chromium.launchPersistentContext(userDataDir, { headless, executablePath });
+  return chromium.launchPersistentContext(userDataDir, {
+    headless,
+    executablePath,
+    // Our shutdown handler owns signals and closes the browser gracefully; Playwright's own
+    // handlers would race it and could force-kill Chrome (leaving its code_sign_clone).
+    handleSIGINT: false,
+    handleSIGTERM: false,
+    handleSIGHUP: false,
+  });
 };
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -96,8 +104,8 @@ async function runPhase(
     throw error;
   }
   if (opts.signal?.aborted) {
-    unregister();
     await closeContext();
+    unregister();
     throw new Error('Login aborted');
   }
   let closedByUser = false;
@@ -155,8 +163,9 @@ async function runPhase(
     if (headless) return null;
     throw new LoginTimeoutError('Login timeout - please try again');
   } finally {
-    unregister();
+    // Close first, then unregister: a shutdown arriving mid-close must still wait for it.
     await closeContext();
+    unregister();
   }
 }
 

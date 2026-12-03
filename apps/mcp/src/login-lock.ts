@@ -20,6 +20,8 @@ interface LockInfo {
 export interface LoginFailure {
   at: number;
   reason: string;
+  /** The GemIndex host whose login failed; the browser profile is shared by all hosts. */
+  host?: string;
 }
 
 export interface LoginLockOptions {
@@ -201,9 +203,9 @@ export class LoginLock {
     if (this.read()?.pid === this.pid) fs.rmSync(this.file, { force: true });
   }
 
-  recordFailure(reason: string): void {
+  recordFailure(reason: string, host?: string): void {
     try {
-      fs.writeFileSync(this.failureFile, JSON.stringify({ at: this.now(), reason }), {
+      fs.writeFileSync(this.failureFile, JSON.stringify({ at: this.now(), reason, host }), {
         mode: 0o600,
       });
     } catch {
@@ -211,11 +213,16 @@ export class LoginLock {
     }
   }
 
-  /** The last login failure recorded by any process, if it happened at or after `since`. */
-  failureSince(since: number): LoginFailure | null {
+  /**
+   * The last login failure recorded by any process, if it happened at or after `since`
+   * and (when given) for the same host: a stage login timing out says nothing about prod.
+   */
+  failureSince(since: number, host?: string): LoginFailure | null {
     try {
       const failure = JSON.parse(fs.readFileSync(this.failureFile, 'utf-8')) as LoginFailure;
-      return failure.at >= since ? failure : null;
+      if (failure.at < since) return null;
+      if (host && failure.host && failure.host !== host) return null;
+      return failure;
     } catch {
       return null;
     }

@@ -328,4 +328,15 @@ describe('resolveCookie', () => {
     assert.equal(result.cookie.value, 'good');
     assert.equal(polls, 1);
   });
+
+  it('ignores a login failure recorded for another host', async () => {
+    const other = otherProcessHoldsLock();
+    onSleep = () => {
+      other.recordFailure('Login timeout - please try again', 'https://stage.example.com');
+      other.release();
+    };
+    const result = await resolveCookie(HOST, deps);
+    assert.equal(result.cookie.value, 'from-browser');
+    assert.equal(browserCalls, 1);
+  });
 });

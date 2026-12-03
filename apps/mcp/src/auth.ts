@@ -164,7 +164,7 @@ export async function resolveCookie(
 
         // The previous holder may have recorded a failure and released the lock between our
         // last failure check and tryAcquire; do not open another window in that case.
-        const failure = announcedWait ? deps.lock.failureSince(waitStart) : null;
+        const failure = announcedWait ? deps.lock.failureSince(waitStart, host) : null;
         if (failure) {
           throw new Error(`Login failed in another gemindex-mcp process: ${failure.reason}`);
         }
@@ -179,7 +179,7 @@ export async function resolveCookie(
       } catch (error) {
         // Let waiting processes give up instead of each opening its own window in turn.
         // An abort (session closed) is not a failure: a waiter should take over the login.
-        if (error instanceof LoginTimeoutError) deps.lock.recordFailure(error.message);
+        if (error instanceof LoginTimeoutError) deps.lock.recordFailure(error.message, host);
         throw error;
       } finally {
         clearInterval(heartbeat);
@@ -200,7 +200,7 @@ export async function resolveCookie(
     const found = readCache(host, deps);
     if (found) return { ...found, source: 'external' };
 
-    const failure = deps.lock.failureSince(waitStart);
+    const failure = deps.lock.failureSince(waitStart, host);
     if (failure) throw new Error(`Login failed in another gemindex-mcp process: ${failure.reason}`);
 
     if (deps.now() - waitStart > deps.waitTimeoutMs) {
