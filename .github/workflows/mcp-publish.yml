@@ -29,8 +29,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '24'
 
       - name: Enable Corepack
         run: corepack enable
@@ -39,16 +38,10 @@ jobs:
         run: yarn install --immutable
 
       - name: Install Playwright browsers
-        working-directory: apps/mcp
-        run: yarn playwright install chromium
+        run: yarn workspace @gemindex/mcp exec playwright install chromium
 
       - name: Build MCP CLI
         run: yarn workspace @gemindex/mcp build
-
-      - name: Configure npm authentication
-        run: |
-          yarn config set npmAuthToken ${{ secrets.NPM_TOKEN }}
-          yarn config set npmAlwaysAuth true
 
       - name: Configure Git
         run: |
@@ -56,12 +49,10 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Release
-        working-directory: apps/mcp
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: github-actions[bot]@users.noreply.github.com
-        run: npx semantic-release
+        run: yarn workspace @gemindex/mcp exec semantic-release
