@@ -12,6 +12,7 @@ import {
   deriveKey,
   epochMsToChromeTime,
   hostMatches,
+  pathMatches,
   readChromeCookie,
   resetKeychainCache,
 } from './chrome-cookies.js';
@@ -40,6 +41,9 @@ function row(overrides: Partial<ChromeCookieRow> & { host_key: string }): Chrome
     value: '',
     encrypted_hex: encrypt('cookie-value', overrides.host_key, 24),
     db_version: '24',
+    path: '/',
+    is_secure: 1,
+    top_frame_site_key: '',
     ...overrides,
   };
 }
@@ -52,6 +56,17 @@ describe('hostMatches', () => {
     assert.equal(hostMatches('example.com', 'gemindex.example.com'), false);
     assert.equal(hostMatches('.ample.com', 'gemindex.example.com'), false);
     assert.equal(hostMatches('other.example.com', 'gemindex.example.com'), false);
+  });
+});
+
+describe('pathMatches', () => {
+  it('follows RFC 6265 path matching', () => {
+    assert.equal(pathMatches('/', '/mcp'), true);
+    assert.equal(pathMatches('/mcp', '/mcp'), true);
+    assert.equal(pathMatches('/gem', '/gem/mcp'), true);
+    assert.equal(pathMatches('/gem/', '/gem/mcp'), true);
+    assert.equal(pathMatches('/ge', '/gem/mcp'), false);
+    assert.equal(pathMatches('/admin', '/mcp'), false);
   });
 });
 
@@ -95,16 +110,21 @@ describe('readChromeCookie', () => {
   let calls: string[];
 
   function fakeExec(rows: ChromeCookieRow[], keychain: () => string = () => PASSWORD): ExecFn {
-    return async (file) => {
+    return async (file, args) => {
       calls.push(path.basename(file));
-      if (file.endsWith('sqlite3')) return JSON.stringify(rows);
+      if (file.endsWith('sqlite3')) {
+        if (args.some((a) => a.includes('pragma_table_info'))) {
+          return 'host_key\nname\npath\nis_secure\ntop_frame_site_key\n';
+        }
+        return JSON.stringify(rows);
+      }
       if (file.endsWith('security')) return keychain() + '\n';
       throw new Error(`unexpected exec ${file}`);
     };
   }
 
-  const read = (exec: ExecFn, extra: object = {}) =>
-    readChromeCookie('https://gemindex.example.com', {
+  const read = (exec: ExecFn, extra: object = {}, host = 'https://gemindex.example.com') =>
+    readChromeCookie(host, {
       chromeDir,
       platform: 'darwin',
       exec,
@@ -130,7 +150,7 @@ describe('readChromeCookie', () => {
   it('skips the Keychain entirely when no matching cookie exists', async () => {
     const cookie = await read(fakeExec([row({ host_key: '.other.com' })]));
     assert.equal(cookie, null);
-    assert.deepEqual(calls, ['sqlite3']);
+    assert.deepEqual(calls, ['sqlite3', 'sqlite3']);
   });
 
   it('ignores expired cookies', async () => {
@@ -139,7 +159,7 @@ describe('readChromeCookie', () => {
       expires_utc: epochMsToChromeTime(NOW - 1000),
     });
     assert.equal(await read(fakeExec([expired])), null);
-    assert.deepEqual(calls, ['sqlite3']);
+    assert.deepEqual(calls, ['sqlite3', 'sqlite3']);
   });
 
   it('prefers the most specific domain over a later-expiring parent-domain cookie', async () => {
@@ -174,14 +194,40 @@ describe('readChromeCookie', () => {
     assert.equal((await read(fakeExec(rows)))?.value, 'newer');
   });
 
-  it('asks the Keychain again after an unanswered (timed-out) prompt', async () => {
+  it('asks the Keychain again after an unanswered prompt, but not right away', async () => {
     let attempts = 0;
     const exec = fakeExec([row({ host_key: '.example.com' })], () => {
       if (++attempts === 1) throw Object.assign(new Error('timeout'), { killed: true });
       return PASSWORD;
     });
     assert.equal(await read(exec), null);
-    assert.equal((await read(exec))?.value, 'cookie-value');
+    assert.equal(await read(exec), null); // still within the retry delay: no new prompt
+    assert.equal(attempts, 1);
+    const later = NOW + 11 * 60 * 1000;
+    assert.equal((await read(exec, { now: () => later }))?.value, 'cookie-value');
+    assert.equal(attempts, 2);
+  });
+
+  it('never sends a Secure cookie to an http:// host', async () => {
+    const exec = fakeExec([row({ host_key: '.example.com', is_secure: 1 })]);
+    assert.equal(await read(exec, {}, 'http://gemindex.example.com'), null);
+    const plain = fakeExec([row({ host_key: '.example.com', is_secure: 0 })]);
+    assert.equal((await read(plain, {}, 'http://gemindex.example.com'))?.value, 'cookie-value');
+  });
+
+  it('skips cookies scoped to a path the /mcp endpoint is not under', async () => {
+    const rows = [row({ host_key: '.example.com', path: '/admin' })];
+    assert.equal(await read(fakeExec(rows)), null);
+    const scoped = [row({ host_key: '.example.com', path: '/gem' })];
+    assert.equal(
+      (await read(fakeExec(scoped), {}, 'https://gemindex.example.com/gem'))?.value,
+      'cookie-value'
+    );
+  });
+
+  it('skips partitioned (CHIPS) cookies', async () => {
+    const rows = [row({ host_key: '.example.com', top_frame_site_key: 'https://other.com' })];
+    assert.equal(await read(fakeExec(rows)), null);
   });
 
   it('returns null when Keychain access is denied', async () => {
@@ -236,10 +282,10 @@ describe(
           'CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);',
           "INSERT INTO meta VALUES ('version', '24');",
           'CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB,',
-          '  expires_utc INTEGER, has_expires INTEGER);',
+          '  expires_utc INTEGER, has_expires INTEGER, path TEXT, is_secure INTEGER);',
           `INSERT INTO cookies VALUES ('.example.com', '_oauth2_proxy', '',`,
-          `  X'${encrypt('real-sqlite-cookie', '.example.com', 24)}', ${expires}, 1);`,
-          `INSERT INTO cookies VALUES ('.example.com', 'other', 'x', X'', ${expires}, 1);`,
+          `  X'${encrypt('real-sqlite-cookie', '.example.com', 24)}', ${expires}, 1, '/', 1);`,
+          `INSERT INTO cookies VALUES ('.example.com', 'other', 'x', X'', ${expires}, 1, '/', 0);`,
         ].join('\n');
         const { execFileSync } = await import('child_process');
         execFileSync('/usr/bin/sqlite3', [db, sql]);

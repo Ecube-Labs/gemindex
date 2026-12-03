@@ -99,4 +99,33 @@ describe('LoginLock', () => {
     now += 50_000; // 100 s after acquiring, 50 s after the last touch (stale age 60 s)
     assert.equal(lock(2).tryAcquire(), false);
   });
+
+  it('does not touch a stale lock while another process is mid-takeover', () => {
+    assert.equal(lock(300).tryAcquire(), true); // holder 300 then dies
+    const takeover = path.join(dir, 'login.lock.takeover');
+    fs.writeFileSync(takeover, JSON.stringify({ pid: 1, createdAt: now }));
+    assert.equal(lock(2).tryAcquire(), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'login.lock'), 'utf-8')).pid, 300);
+    assert.equal(fs.existsSync(takeover), true);
+  });
+
+  it('clears a takeover lock abandoned by a dead process, then takes over', () => {
+    assert.equal(lock(300).tryAcquire(), true);
+    const takeover = path.join(dir, 'login.lock.takeover');
+    fs.writeFileSync(takeover, JSON.stringify({ pid: 301, createdAt: now }));
+    assert.equal(lock(2).tryAcquire(), false); // clears the abandoned takeover
+    assert.equal(fs.existsSync(takeover), false);
+    assert.equal(lock(2).tryAcquire(), true);
+  });
+
+  it('only one of several processes wins a stale-lock takeover', () => {
+    assert.equal(lock(300).tryAcquire(), true);
+    alive.add(3).add(4);
+    const winners = [1, 2, 3, 4].filter((pid) => lock(pid).tryAcquire());
+    assert.equal(winners.length, 1);
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((f) => f.startsWith('login.lock')),
+      ['login.lock']
+    );
+  });
 });

@@ -41,6 +41,10 @@ export interface ChromeCookieRow {
   value: string;
   encrypted_hex: string;
   db_version: string | null;
+  path: string;
+  is_secure: number;
+  /** Non-empty for partitioned (CHIPS) cookies; absent on old schemas. */
+  top_frame_site_key?: string | null;
 }
 
 export type ExecFn = (file: string, args: string[], timeoutMs: number) => Promise<string>;
@@ -112,16 +116,31 @@ export function decryptValue(
   return value;
 }
 
+/** RFC 6265 path-match: whether a cookie scoped to `cookiePath` is sent for `requestPath`. */
+export function pathMatches(cookiePath: string, requestPath: string): boolean {
+  if (!cookiePath || cookiePath === requestPath) return true;
+  if (!requestPath.startsWith(cookiePath)) return false;
+  return cookiePath.endsWith('/') || requestPath[cookiePath.length] === '/';
+}
+
 /**
- * Picks matching, unexpired rows for `hostname`, most specific first: a host-only cookie,
+ * Picks the rows Chrome itself would send to `requestUrl` (domain, path, Secure only over
+ * https, never partitioned) that are unexpired, most specific first: a host-only cookie,
  * then longer (closer) domains, so a parent-domain `_oauth2_proxy` from another
  * oauth2-proxy deployment never beats GemIndex's own. Ties go to the latest expiry.
  */
-export function candidateRows(rows: ChromeCookieRow[], hostname: string, now: number) {
+export function candidateRows(rows: ChromeCookieRow[], requestUrl: URL, now: number) {
   const specificity = (hostKey: string) =>
     hostKey.startsWith('.') ? hostKey.length - 1 : Number.MAX_SAFE_INTEGER;
+  const secureRequest = requestUrl.protocol === 'https:';
   return rows
-    .filter((row) => hostMatches(row.host_key, hostname))
+    .filter(
+      (row) =>
+        hostMatches(row.host_key, requestUrl.hostname) &&
+        pathMatches(row.path, requestUrl.pathname) &&
+        (!row.is_secure || secureRequest) &&
+        !row.top_frame_site_key
+    )
     .map((row) => ({
       row,
       expires: row.has_expires ? chromeTimeToEpochMs(row.expires_utc) : now + SESSION_COOKIE_TTL_MS,
@@ -151,9 +170,19 @@ async function queryRows(dbPath: string, exec: ExecFn): Promise<ChromeCookieRow[
     for (const suffix of ['-journal', '-wal']) {
       if (fs.existsSync(dbPath + suffix)) fs.copyFileSync(dbPath + suffix, copy + suffix);
     }
+    // Partitioned cookies (top_frame_site_key) only exist in newer schemas; select the
+    // column when present so older Chrome versions keep working.
+    const columns = await exec(
+      '/usr/bin/sqlite3',
+      [copy, "SELECT name FROM pragma_table_info('cookies')"],
+      10_000
+    );
+    const partitionColumn = columns.split('\n').some((c) => c.trim() === 'top_frame_site_key')
+      ? ', top_frame_site_key'
+      : '';
     const sql =
       'SELECT host_key, CAST(expires_utc AS TEXT) AS expires_utc, has_expires, value, ' +
-      'hex(encrypted_value) AS encrypted_hex, ' +
+      `hex(encrypted_value) AS encrypted_hex, path, is_secure${partitionColumn}, ` +
       "(SELECT value FROM meta WHERE key = 'version') AS db_version " +
       `FROM cookies WHERE name = '${COOKIE_NAME}'`;
     const out = await exec('/usr/bin/sqlite3', ['-json', copy, sql], 10_000);
@@ -163,14 +192,25 @@ async function queryRows(dbPath: string, exec: ExecFn): Promise<ChromeCookieRow[
   }
 }
 
-/** Keychain lookups are cached per process (including failures) so we prompt at most once. */
+/**
+ * Keychain lookups are cached per process so we prompt at most once. A denial stays cached;
+ * an unanswered prompt (timeout) may be asked again, but not before this much time passed,
+ * so an ignored dialog does not keep reappearing while the login window is open.
+ */
+const KEYCHAIN_RETRY_AFTER_TIMEOUT_MS = 10 * 60 * 1000;
 let keyPromise: Promise<Buffer | null> | null = null;
+let keyRetryAt = 0;
 
 export function resetKeychainCache(): void {
   keyPromise = null;
+  keyRetryAt = 0;
 }
 
-function getKey(exec: ExecFn): Promise<Buffer | null> {
+function getKey(exec: ExecFn, now: number): Promise<Buffer | null> {
+  if (keyRetryAt && now >= keyRetryAt) {
+    keyPromise = null;
+    keyRetryAt = 0;
+  }
   keyPromise ??= exec(
     '/usr/bin/security',
     ['find-generic-password', '-w', '-s', 'Chrome Safe Storage', '-a', 'Chrome'],
@@ -180,7 +220,7 @@ function getKey(exec: ExecFn): Promise<Buffer | null> {
     .catch((error: NodeJS.ErrnoException & { killed?: boolean }) => {
       // A timeout (prompt left unanswered) is not a denial: ask again on a later poll.
       // An explicit denial or missing item stays cached so we do not prompt repeatedly.
-      if (error.killed) keyPromise = null;
+      if (error.killed) keyRetryAt = now + KEYCHAIN_RETRY_AFTER_TIMEOUT_MS;
       return null;
     });
   return keyPromise;
@@ -206,18 +246,19 @@ export async function readChromeCookie(
   if (platform !== 'darwin') return null;
 
   try {
-    const hostname = new URL(host).hostname;
+    // The proxy sends the cookie to `${host}/mcp`; pick only cookies Chrome would send there.
+    const requestUrl = new URL(`${host}/mcp`);
     const dbPath = cookieDbPath(chromeDir, profile);
     if (!dbPath) return null;
 
-    const candidates = candidateRows(await queryRows(dbPath, exec), hostname, now());
+    const candidates = candidateRows(await queryRows(dbPath, exec), requestUrl, now());
     if (candidates.length === 0) return null;
 
     for (const { row, expires } of candidates) {
       let value = row.value;
       if (row.encrypted_hex) {
         // Only touch the Keychain once we know there is a cookie worth decrypting.
-        const key = await getKey(exec);
+        const key = await getKey(exec, now());
         if (!key) return null;
         try {
           value = decryptValue(

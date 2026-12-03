@@ -9,6 +9,8 @@ import path from 'path';
 
 /** A lock older than this is abandoned even if its pid is alive (pids get reused). */
 export const DEFAULT_LOCK_STALE_MS = 10 * 60 * 1000;
+/** A takeover lock older than this (or whose pid is dead) was abandoned mid-takeover. */
+const TAKEOVER_STALE_MS = 30 * 1000;
 
 interface LockInfo {
   pid: number;
@@ -40,6 +42,7 @@ export function isProcessAlive(pid: number): boolean {
 export class LoginLock {
   readonly file: string;
   readonly failureFile: string;
+  private readonly takeoverFile: string;
   private readonly staleMs: number;
   private readonly now: () => number;
   private readonly pid: number;
@@ -52,6 +55,7 @@ export class LoginLock {
   ) {
     this.file = path.join(dir, 'login.lock');
     this.failureFile = path.join(dir, 'login-failed.json');
+    this.takeoverFile = path.join(dir, 'login.lock.takeover');
     this.staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
     this.now = options.now ?? Date.now;
     this.pid = options.pid ?? process.pid;
@@ -82,61 +86,96 @@ export class LoginLock {
   /** Tries to take the lock without waiting. Clears a stale lock first. */
   tryAcquire(): boolean {
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      // Write the content to a private temp file, then hard-link it into place: link() fails
-      // if the lock exists, and a lock never appears empty to other processes.
-      const tmp = `${this.file}.${this.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ pid: this.pid, createdAt: this.now() }), {
-        mode: 0o600,
-      });
-      try {
-        fs.linkSync(tmp, this.file);
-        this.held = true;
-        return true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      } finally {
-        fs.rmSync(tmp, { force: true });
-      }
-      const stale = this.read();
-      if (!this.isStale(stale)) return false;
-      if (!this.clearStale(stale)) return false;
+    if (this.create(this.file)) {
+      this.held = true;
+      return true;
     }
-    return false;
+    if (!this.isStale(this.read())) return false;
+    // Stale: remove it, but only while holding the takeover lock. Every removal of a lock
+    // that is not ours happens under it, so two processes can never both "clear" the same
+    // stale lock and end up deleting a fresh one (rename-aside cannot guarantee that).
+    if (!this.create(this.takeoverFile)) {
+      this.clearAbandonedTakeover();
+      return false;
+    }
+    try {
+      // Re-check under the takeover lock: someone may have already replaced it, or released
+      // it (then a normal create may land at any moment, so never unlink a missing path).
+      let raw: string | null = null;
+      try {
+        raw = fs.readFileSync(this.file, 'utf-8');
+      } catch {
+        // Gone: just try the normal create below.
+      }
+      if (raw !== null) {
+        let info: LockInfo | null = null;
+        try {
+          info = JSON.parse(raw) as LockInfo;
+        } catch {
+          // Unreadable: garbage, i.e. stale.
+        }
+        if (!this.isStale(info)) return false;
+        try {
+          if (fs.readFileSync(this.file, 'utf-8') === raw) fs.rmSync(this.file);
+        } catch {
+          // Already gone.
+        }
+      }
+      if (!this.create(this.file)) return false;
+      this.held = true;
+      return true;
+    } finally {
+      fs.rmSync(this.takeoverFile, { force: true });
+    }
   }
 
   /**
-   * Removes the lock file only if it is still the stale lock we inspected. Another process
-   * may have cleared it and written a fresh lock in between; that one is put back untouched.
-   * Returns false when the lock now belongs to someone else.
+   * Atomically creates `target` with our lock content: write a private temp file, then
+   * hard-link it into place. link() fails if `target` exists, and the file never appears
+   * empty to other processes.
    */
-  private clearStale(stale: LockInfo | null): boolean {
-    const aside = `${this.file}.stale.${this.pid}`;
+  private create(target: string): boolean {
+    const tmp = `${target}.${this.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ pid: this.pid, createdAt: this.now() }), {
+      mode: 0o600,
+    });
     try {
-      fs.renameSync(this.file, aside);
-    } catch {
-      return true; // Already cleared by someone else; retry the create.
-    }
-    let moved: LockInfo | null = null;
-    try {
-      moved = JSON.parse(fs.readFileSync(aside, 'utf-8')) as LockInfo;
-    } catch {
-      // Unreadable: locks are written atomically, so this is garbage, i.e. stale.
-    }
-    const same = moved?.pid === stale?.pid && moved?.createdAt === stale?.createdAt;
-    if (same || this.isStale(moved)) {
-      fs.rmSync(aside, { force: true });
+      fs.linkSync(tmp, target);
       return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      return false;
+    } finally {
+      fs.rmSync(tmp, { force: true });
     }
-    // We grabbed someone's fresh lock: restore it without overwriting a newer one.
+  }
+
+  /**
+   * A takeover takes milliseconds; one left behind means its process died mid-takeover.
+   * Remove it once it is clearly abandoned so stale locks can be taken over again.
+   */
+  private clearAbandonedTakeover(): void {
+    let raw: string;
     try {
-      fs.linkSync(aside, this.file);
+      raw = fs.readFileSync(this.takeoverFile, 'utf-8');
     } catch {
-      // A newer lock already exists; the fresh one we moved is lost, but its owner still
-      // believes it holds the lock and release() checks the pid, so nothing is deleted.
+      return; // Gone already; never delete a path we have not just inspected.
     }
-    fs.rmSync(aside, { force: true });
-    return false;
+    let info: LockInfo | null = null;
+    try {
+      info = JSON.parse(raw) as LockInfo;
+    } catch {
+      // Takeover locks are written atomically, so unreadable content is garbage.
+    }
+    if (info && this.isAlive(info.pid) && this.now() - info.createdAt < TAKEOVER_STALE_MS) return;
+    // Remove it only if it still holds what we read. A process that died mid-takeover is
+    // rare; the remaining window (it is replaced between this read and the unlink) needs a
+    // second crash-and-race at the same moment.
+    try {
+      if (fs.readFileSync(this.takeoverFile, 'utf-8') === raw) fs.rmSync(this.takeoverFile);
+    } catch {
+      // Already removed by someone else.
+    }
   }
 
   /**
