@@ -30,8 +30,12 @@ export async function shutdown(exitCode: number): Promise<never> {
     controller.abort();
     // Run in reverse registration order, one at a time: the browser registered after the lock
     // must be fully closed before the lock is released and another process launches it.
+    // Drain until empty rather than iterating a snapshot, so a step registered while an
+    // earlier one runs (e.g. a browser that finished launching) is still cleaned up.
     const steps = (async () => {
-      for (const fn of [...cleanups].reverse()) {
+      while (cleanups.size > 0) {
+        const fn = [...cleanups].pop()!;
+        cleanups.delete(fn);
         await Promise.resolve()
           .then(fn)
           .catch(() => {});

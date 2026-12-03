@@ -77,16 +77,29 @@ async function runPhase(
   opts: Required<Pick<BrowserLoginOptions, 'launch' | 'pollMs' | 'sleep' | 'now' | 'log'>> &
     BrowserLoginOptions
 ): Promise<{ cookie: FoundCookie; source: BrowserLoginSource } | null> {
-  const context = await opts.launch({
+  const launching = opts.launch({
     userDataDir: opts.profileDir,
     headless,
     executablePath: opts.browserPath,
   });
   // One close shared by shutdown and the normal exit path, and always awaited, so callers
-  // (e.g. the lock release) run only after Chrome has fully exited.
+  // (e.g. the lock release) run only after Chrome has fully exited. It is registered before
+  // the launch finishes, so a shutdown during launch still waits for Chrome and closes it.
   let closing: Promise<void> | null = null;
-  const closeContext = () => (closing ??= context.close().catch(() => {}));
+  const closeContext = () => (closing ??= launching.then((ctx) => ctx.close()).catch(() => {}));
   const unregister = onShutdown(closeContext);
+  let context: LoginContext;
+  try {
+    context = await launching;
+  } catch (error) {
+    unregister();
+    throw error;
+  }
+  if (opts.signal?.aborted) {
+    unregister();
+    await closeContext();
+    throw new Error('Login aborted');
+  }
   let closedByUser = false;
   context.on('close', () => {
     closedByUser = true;

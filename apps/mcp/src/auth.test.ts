@@ -80,21 +80,28 @@ describe('resolveCookie', () => {
   }
 
   describe('fallback order', () => {
-    it('1. uses the Chrome profile cookie first and caches it', async () => {
+    it('1. uses a valid cached cookie without touching Chrome (no Keychain prompt)', async () => {
       chromeCookie = fresh('from-chrome');
-      deps.store.save(HOST, fresh('from-cache'));
-      const result = await resolveCookie(HOST, deps);
-      assert.deepEqual(result, { cookie: chromeCookie, source: 'chrome' });
-      assert.equal(deps.store.load(HOST, now)?.value, 'from-chrome');
-      assert.equal(browserCalls, 0);
-    });
-
-    it('2. falls back to the cache when Chrome has nothing', async () => {
       deps.store.save(HOST, fresh('from-cache'));
       const result = await resolveCookie(HOST, deps);
       assert.equal(result.source, 'cache');
       assert.equal(result.cookie.value, 'from-cache');
+      assert.equal(chromeReads, 0);
       assert.equal(browserCalls, 0);
+    });
+
+    it('2. reads Chrome under the lock when the cache misses, and caches it', async () => {
+      chromeCookie = fresh('from-chrome');
+      deps.readChrome = async () => {
+        chromeReads++;
+        assert.equal(fs.existsSync(path.join(dir, 'login.lock')), true, 'Chrome read under lock');
+        return chromeCookie;
+      };
+      const result = await resolveCookie(HOST, deps);
+      assert.deepEqual(result, { cookie: chromeCookie, source: 'chrome' });
+      assert.equal(deps.store.load(HOST, now)?.value, 'from-chrome');
+      assert.equal(browserCalls, 0);
+      assert.equal(fs.existsSync(path.join(dir, 'login.lock')), false);
     });
 
     it('3/4. runs the browser login only when both are missing, then caches and unlocks', async () => {
@@ -141,25 +148,43 @@ describe('resolveCookie', () => {
       assert.ok(logs.some((l) => l.includes('waiting')));
     });
 
-    it('also picks up a cookie that appears in Chrome while waiting', async () => {
+    it('never reads Chrome (or the Keychain) while waiting for the lock holder', async () => {
       otherProcessHoldsLock();
-      onSleep = () => {
-        if (now > Date.UTC(2026, 11, 1) + 6000) chromeCookie = fresh('chrome-later');
-      };
-      const result = await resolveCookie(HOST, deps);
-      assert.equal(result.source, 'chrome');
-      assert.equal(browserCalls, 0);
-    });
-
-    it('throttles Chrome reads while waiting', async () => {
-      otherProcessHoldsLock();
+      chromeCookie = fresh('in-chrome');
       let polls = 0;
       onSleep = () => {
         if (++polls === 20) new CookieStore(dir).save(HOST, fresh('x'));
       };
+      const result = await resolveCookie(HOST, deps);
+      assert.equal(result.source, 'external');
+      assert.equal(chromeReads, 0);
+    });
+
+    it('throttles Chrome reads while the holder waits in the login window', async () => {
+      deps.browserLogin = async ({ checkExternal }) => {
+        browserCalls++;
+        for (let i = 0; i < 20; i++) {
+          await checkExternal();
+          now += 1000;
+        }
+        return { cookie: fresh('from-browser'), source: 'interactive' };
+      };
       await resolveCookie(HOST, deps);
-      // 1 initial read + one per 5 s over 20 s of polling.
+      // 1 read before the browser + one per 5 s over 20 s in the login loop.
       assert.ok(chromeReads <= 6, `chrome read ${chromeReads} times`);
+    });
+
+    it('closes the login loop on a cookie that appears in Chrome', async () => {
+      deps.browserLogin = async ({ checkExternal }) => {
+        browserCalls++;
+        chromeCookie = fresh('chrome-later');
+        now += 10_000;
+        const cookie = await checkExternal();
+        assert.equal(cookie?.value, 'chrome-later');
+        return { cookie: cookie!, source: 'external' };
+      };
+      const result = await resolveCookie(HOST, deps);
+      assert.equal(result.cookie.value, 'chrome-later');
     });
 
     it('takes over when the holder exits without a cookie', async () => {
@@ -220,18 +245,17 @@ describe('resolveCookie', () => {
       assert.equal(fs.existsSync(path.join(dir, 'login.lock')), false);
     });
 
-    it('re-checks the sources after acquiring the lock', async () => {
-      let first = true;
-      deps.readChrome = async () => {
-        // Nothing on the first look; the cookie lands just before we take the lock.
-        if (first) {
-          first = false;
-          return null;
-        }
-        return fresh('landed-late');
+    it('re-checks the cache after acquiring the lock', async () => {
+      const realAcquire = deps.lock.tryAcquire.bind(deps.lock);
+      deps.lock.tryAcquire = () => {
+        // The previous holder saved a cookie just before we took the lock.
+        new CookieStore(dir).save(HOST, fresh('landed-late'));
+        return realAcquire();
       };
       const result = await resolveCookie(HOST, deps);
       assert.equal(result.cookie.value, 'landed-late');
+      assert.equal(result.source, 'external');
+      assert.equal(chromeReads, 0);
       assert.equal(browserCalls, 0);
     });
   });
@@ -248,7 +272,7 @@ describe('resolveCookie', () => {
       deps.chromeProfile = 'Default';
       await ensureAuthenticated(HOST, {}, deps);
       assert.ok(
-        logs.some((l) => l.includes('no valid cookie in chrome profile "Default" or cache'))
+        logs.some((l) => l.includes('no valid cookie in cache or chrome profile "Default"'))
       );
       assert.ok(logs.includes(sourceMessage('interactive')));
     });
@@ -276,5 +300,32 @@ describe('resolveCookie', () => {
       assert.equal(forced.chromeProfile, undefined);
       assert.equal(defaultAuthDeps({ configDir: dir }).chromeProfile, 'Default');
     });
+  });
+
+  it('tightens permissions of an existing cookie cache from older versions', () => {
+    fs.chmodSync(dir, 0o755);
+    fs.writeFileSync(path.join(dir, 'cookies.json'), '[]', { mode: 0o644 });
+    fs.chmodSync(path.join(dir, 'cookies.json'), 0o644);
+    new CookieStore(dir);
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(dir, 'cookies.json')).mode & 0o777, 0o600);
+  });
+
+  it('never accepts the cookie --clear just removed, from any source', async () => {
+    deps.rejectedValue = 'bad';
+    chromeCookie = fresh('bad'); // Chrome still has it
+    let polls = 0;
+    deps.browserLogin = async ({ checkExternal }) => {
+      browserCalls++;
+      // Another process puts the bad cookie back in the cache meanwhile.
+      new CookieStore(dir).save(HOST, fresh('bad'));
+      now += 10_000;
+      assert.equal(await checkExternal(), null);
+      polls++;
+      return { cookie: fresh('good'), source: 'interactive' };
+    };
+    const result = await resolveCookie(HOST, deps);
+    assert.equal(result.cookie.value, 'good');
+    assert.equal(polls, 1);
   });
 });

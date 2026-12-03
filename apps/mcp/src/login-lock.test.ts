@@ -90,4 +90,13 @@ describe('LoginLock', () => {
       ['login.lock']
     );
   });
+
+  it('stays fresh past the stale age while the holder keeps touching it', () => {
+    const a = lock(1);
+    assert.equal(a.tryAcquire(), true);
+    now += 50_000;
+    a.touch();
+    now += 50_000; // 100 s after acquiring, 50 s after the last touch (stale age 60 s)
+    assert.equal(lock(2).tryAcquire(), false);
+  });
 });

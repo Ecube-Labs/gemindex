@@ -139,6 +139,23 @@ export class LoginLock {
     return false;
   }
 
+  /**
+   * Refreshes the lock's timestamp while we hold it, so a long login (slow launch plus the
+   * full login timeout) is never mistaken for a stale lock by a waiting process.
+   */
+  touch(): void {
+    if (!this.held || this.read()?.pid !== this.pid) return;
+    const tmp = `${this.file}.${this.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ pid: this.pid, createdAt: this.now() }), {
+        mode: 0o600,
+      });
+      fs.renameSync(tmp, this.file);
+    } catch {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+
   release(): void {
     if (!this.held) return;
     this.held = false;

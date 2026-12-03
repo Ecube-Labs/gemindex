@@ -34,6 +34,24 @@ export class CookieStore {
 
   constructor(readonly configDir: string = DEFAULT_CONFIG_DIR) {
     this.file = path.join(configDir, 'cookies.json');
+    this.tightenPermissions();
+  }
+
+  /**
+   * Older versions created `~/.gemindex` as 0755 and `cookies.json` as 0644. The cookie is a
+   * bearer credential, so restrict both to the owner even if nothing gets saved this run.
+   */
+  private tightenPermissions(): void {
+    for (const [target, mode] of [
+      [this.configDir, 0o700],
+      [this.file, 0o600],
+    ] as const) {
+      try {
+        fs.chmodSync(target, mode);
+      } catch {
+        // Missing (nothing cached yet) or not ours: nothing to tighten.
+      }
+    }
   }
 
   private readAll(): StoredCookie[] {
@@ -59,6 +77,12 @@ export class CookieStore {
     if (!cookie) return null;
     const found = { value: cookie.value, expires: cookie.expires };
     return isFresh(found, now) ? found : null;
+  }
+
+  /** The cached cookie for `host`, expired or not. */
+  loadAny(host: string): FoundCookie | null {
+    const cookie = this.readAll().find((c) => c.host === host);
+    return cookie ? { value: cookie.value, expires: cookie.expires } : null;
   }
 
   save(host: string, cookie: FoundCookie): void {

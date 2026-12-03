@@ -173,4 +173,15 @@ describe('browserLogin', () => {
     cookieExpiresSec = 30; // now is 0 ms, so this expires within the 60 s safety margin
     await assert.rejects(run(), LoginTimeoutError);
   });
+
+  it('closes a browser that finishes launching after shutdown began', async () => {
+    const controller = new AbortController();
+    const slowLaunch: LaunchFn = async (opts) => {
+      controller.abort(); // shutdown arrives while Chrome is still starting
+      return launch(opts);
+    };
+    await assert.rejects(run({ signal: controller.signal, launch: slowLaunch }), /aborted/);
+    assert.equal(contexts.length, 1);
+    assert.equal(contexts[0]?.closed, true);
+  });
 });

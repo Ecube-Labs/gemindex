@@ -2,13 +2,15 @@
  * Resolves the oauth2-proxy `_oauth2_proxy` cookie for a GemIndex host.
  *
  * Fallback order:
- *   1. The owner's own Chrome profile cookie DB (macOS; silent on any failure)
- *   2. The `~/.gemindex/cookies.json` cache
+ *   1. The `~/.gemindex/cookies.json` cache
+ *   2. The owner's own Chrome profile cookie DB (macOS; silent on any failure)
  *   3. Headless browser on the dedicated profile `~/.gemindex/browser-profile`
  *   4. A visible login window on the same profile
  *
- * Steps 3-4 are single-flight across processes: only the holder of `~/.gemindex/login.lock`
- * launches a browser; every other process polls steps 1-2 until a cookie appears.
+ * Steps 2-4 are single-flight across processes: only the holder of `~/.gemindex/login.lock`
+ * reads Chrome (the Keychain prompt) or launches a browser; every other process polls the
+ * cache until a cookie appears. So the Keychain is asked only when the cache is missing or
+ * expired, and by one process at a time.
  */
 import path from 'path';
 import { browserLogin, LoginTimeoutError, type BrowserLoginOptions } from './browser-login.js';
@@ -28,6 +30,8 @@ export interface AuthOptions {
    * skipped for this run, so a cookie the server rejects is not simply picked up again.
    */
   forceLogin?: boolean;
+  /** Cookie value `--clear` just removed; never accept it again during this run. */
+  rejectedValue?: string;
   configDir?: string;
 }
 
@@ -46,6 +50,8 @@ export interface AuthDeps {
   log: (message: string) => void;
   /** Chrome profile being read, for log lines; undefined when Chrome cookies are disabled. */
   chromeProfile?: string;
+  /** A cookie value known to be bad (cleared by `--clear`); skipped wherever it shows up. */
+  rejectedValue?: string;
   /** How often waiting processes poll for a cookie. */
   pollMs: number;
   /** Chrome DB reads are heavier (file copy + sqlite3); do them at most this often while waiting. */
@@ -75,34 +81,45 @@ export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log,
     chromeProfile: useChrome ? profile : undefined,
+    rejectedValue: options.rejectedValue,
     pollMs: 1000,
     chromePollMs: 5000,
     waitTimeoutMs: 15 * 60 * 1000,
   };
 }
 
+const usable = (cookie: FoundCookie | null | undefined, deps: AuthDeps, now: number) =>
+  isFresh(cookie, now) && cookie.value !== deps.rejectedValue;
+
+function readCache(host: string, deps: AuthDeps) {
+  const now = deps.now();
+  const cached = deps.store.load(host, now);
+  return usable(cached, deps, now) ? { cookie: cached!, source: 'cache' as const } : null;
+}
+
 /**
- * Checks the passive cookie sources (Chrome DB, then cache). Chrome reads are throttled to
- * `chromePollMs` so polling loops do not copy the DB every second.
+ * Lock holder only: checks the cache, then the Chrome DB (which may prompt the Keychain).
+ * Chrome reads are throttled to `chromePollMs` so the login loop does not copy the DB
+ * every second.
  */
-function passiveSources(host: string, deps: AuthDeps) {
+function holderSources(host: string, deps: AuthDeps) {
   let lastChromeCheck = -Infinity;
   return async (): Promise<{ cookie: FoundCookie; source: CookieSource } | null> => {
+    const cached = readCache(host, deps);
+    if (cached) return cached;
     const now = deps.now();
-    if (now - lastChromeCheck >= deps.chromePollMs) {
-      lastChromeCheck = now;
-      const chrome = await deps.readChrome(host);
-      if (isFresh(chrome, now)) {
-        deps.store.save(host, chrome);
-        return { cookie: chrome, source: 'chrome' };
-      }
-    }
-    const cached = deps.store.load(host, now);
-    return cached ? { cookie: cached, source: 'cache' } : null;
+    if (now - lastChromeCheck < deps.chromePollMs) return null;
+    lastChromeCheck = now;
+    const chrome = await deps.readChrome(host);
+    if (!usable(chrome, deps, now)) return null;
+    deps.store.save(host, chrome!);
+    return { cookie: chrome!, source: 'chrome' };
   };
 }
 
 const LOG_PREFIX = '[gemindex-mcp]';
+/** Lock holders refresh the lock this often; well under the 10-minute stale age. */
+const LOCK_HEARTBEAT_MS = 60 * 1000;
 
 export function sourceMessage(source: CookieSource, chromeProfile?: string): string {
   const detail: Record<CookieSource, string> = {
@@ -119,15 +136,8 @@ export async function resolveCookie(
   host: string,
   deps: AuthDeps
 ): Promise<{ cookie: FoundCookie; source: CookieSource }> {
-  const check = passiveSources(host, deps);
-  const quick = await check();
+  const quick = readCache(host, deps);
   if (quick) return quick;
-
-  deps.log(
-    `${LOG_PREFIX} no valid cookie in ` +
-      (deps.chromeProfile ? `chrome profile "${deps.chromeProfile}" or ` : '') +
-      'cache; starting browser login'
-  );
 
   const waitStart = deps.now();
   let announcedWait = false;
@@ -137,10 +147,20 @@ export async function resolveCookie(
 
     if (deps.lock.tryAcquire()) {
       const unregister = onShutdown(() => deps.lock.release());
+      const heartbeat = setInterval(() => deps.lock.touch(), LOCK_HEARTBEAT_MS);
+      heartbeat.unref();
       try {
-        // Another process may have finished just before we got the lock.
-        const late = await passiveSources(host, deps)();
-        if (late) return late;
+        // The cache again (another process may have just finished), then the Chrome DB.
+        const check = holderSources(host, deps);
+        const passive = await check();
+        if (passive)
+          return passive.source === 'cache' ? { ...passive, source: 'external' } : passive;
+
+        deps.log(
+          `${LOG_PREFIX} no valid cookie in cache` +
+            (deps.chromeProfile ? ` or chrome profile "${deps.chromeProfile}"` : '') +
+            '; starting browser login'
+        );
 
         // The previous holder may have recorded a failure and released the lock between our
         // last failure check and tryAcquire; do not open another window in that case.
@@ -162,6 +182,7 @@ export async function resolveCookie(
         if (error instanceof LoginTimeoutError) deps.lock.recordFailure(error.message);
         throw error;
       } finally {
+        clearInterval(heartbeat);
         deps.lock.release();
         unregister();
       }
@@ -176,8 +197,8 @@ export async function resolveCookie(
 
     await deps.sleep(deps.pollMs);
 
-    const found = await check();
-    if (found) return { ...found, source: found.source === 'cache' ? 'external' : found.source };
+    const found = readCache(host, deps);
+    if (found) return { ...found, source: 'external' };
 
     const failure = deps.lock.failureSince(waitStart);
     if (failure) throw new Error(`Login failed in another gemindex-mcp process: ${failure.reason}`);
@@ -198,7 +219,11 @@ export async function ensureAuthenticated(
   return cookie.value;
 }
 
-export function clearCookie(host?: string, configDir?: string): void {
-  new CookieStore(configDir).clear(host);
+/** Clears the cache; returns the value that was cached for `host`, if any. */
+export function clearCookie(host?: string, configDir?: string): string | undefined {
+  const store = new CookieStore(configDir);
+  const previous = host ? store.loadAny(host)?.value : undefined;
+  store.clear(host);
   console.error(host ? `Cleared cookie for ${host}` : 'Cleared all cookies');
+  return previous;
 }

@@ -86,12 +86,14 @@ Configuration (.mcp.json):
   }
 
 How the OAuth cookie is found (first hit wins):
-  1. Your Chrome profile's cookie DB (macOS; Keychain may ask once - choose "Always Allow")
-  2. Cache: ~/.gemindex/cookies.json
+  1. Cache: ~/.gemindex/cookies.json
+  2. Your Chrome profile's cookie DB (macOS). macOS asks for Keychain access to
+     "Chrome Safe Storage": click "Allow", NOT "Always Allow" (that lets any local
+     program read the key to all your Chrome cookies and passwords without asking).
   3. Headless browser on the dedicated profile ~/.gemindex/browser-profile
   4. A login window on that same profile
-  Only one gemindex-mcp process opens a browser at a time (~/.gemindex/login.lock);
-  the others wait and reuse the cookie it saves.
+  Steps 2-4 run in one gemindex-mcp process at a time (~/.gemindex/login.lock), only
+  when the cache is missing or expired; the others wait and reuse the cookie it saves.
 `);
 }
 
@@ -105,9 +107,7 @@ async function main(): Promise<void> {
 
   installShutdownHandlers();
 
-  if (clear) {
-    clearCookie(host);
-  }
+  const rejectedValue = clear ? clearCookie(host) : undefined;
 
   try {
     let cookie: string | undefined;
@@ -119,6 +119,7 @@ async function main(): Promise<void> {
         chromeProfile,
         useChromeCookies,
         forceLogin: clear,
+        rejectedValue,
       });
     } else {
       console.error('Skipping OAuth authentication');

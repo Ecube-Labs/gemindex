@@ -134,7 +134,7 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/):
 - `apps/api/src/mcp/tools/`: MCP Tools (list_stores, get_store, list_files, search, get_operation)
 - `apps/api/src/routes/mcp.ts`: MCP HTTP endpoint with Basic Auth middleware
 - `apps/mcp/src/index.ts`: MCP stdio proxy CLI entry point
-- `apps/mcp/src/auth.ts`: OAuth cookie resolution: Chrome profile DB → `~/.gemindex/cookies.json` → headless persistent profile → login window, single-flight via `~/.gemindex/login.lock`
+- `apps/mcp/src/auth.ts`: OAuth cookie resolution: `~/.gemindex/cookies.json` → Chrome profile DB → headless persistent profile → login window; steps after the cache run only in the `~/.gemindex/login.lock` holder
 - `apps/mcp/src/proxy.ts`: MCP stdio-to-HTTP proxy implementation
 - `apps/dashboard/src/lib/api.ts`: Frontend API client
 - `apps/dashboard/src/hooks/`: React Query hooks (use-stores, use-files, use-search)
