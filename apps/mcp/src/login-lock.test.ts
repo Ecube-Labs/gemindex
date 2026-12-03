@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
-import { guardPath, LoginLock } from './login-lock.js';
+import { guardPath, isProcessAlive, LoginLock } from './login-lock.js';
 
 const LOCK_MODULE = fileURLToPath(new URL('./login-lock.ts', import.meta.url));
 
@@ -218,5 +218,18 @@ while (Date.now() < end) {
       }
     }
     assert.ok(acquisitions > 20, `only ${acquisitions} acquisitions`);
+  });
+
+  it('reads a real process start time whatever the locale', () => {
+    const saved = process.env.LC_ALL;
+    process.env.LC_ALL = 'ko_KR.UTF-8';
+    try {
+      assert.equal(isProcessAlive(process.pid, Date.now()), true);
+      // A file written before this process started cannot be ours: the pid was reused.
+      assert.equal(isProcessAlive(process.pid, 0), false);
+    } finally {
+      if (saved === undefined) delete process.env.LC_ALL;
+      else process.env.LC_ALL = saved;
+    }
   });
 });

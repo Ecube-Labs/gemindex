@@ -65,6 +65,8 @@ function processStartTime(pid: number): number | null {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 5000,
+      // lstart follows the locale (e.g. Korean month names), which Date.parse cannot read.
+      env: { ...process.env, LC_ALL: 'C' },
     });
     const started = Date.parse(out.trim());
     return Number.isNaN(started) ? null : started;
