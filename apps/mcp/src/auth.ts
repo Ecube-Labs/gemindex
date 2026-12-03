@@ -39,6 +39,8 @@ export interface AuthDeps {
   now: () => number;
   sleep: (ms: number) => Promise<void>;
   log: (message: string) => void;
+  /** Chrome profile being read, for log lines; undefined when Chrome cookies are disabled. */
+  chromeProfile?: string;
   /** How often waiting processes poll for a cookie. */
   pollMs: number;
   /** Chrome DB reads are heavier (file copy + sqlite3); do them at most this often while waiting. */
@@ -69,6 +71,7 @@ export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
     now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log,
+    chromeProfile: options.useChromeCookies === false ? undefined : profile,
     pollMs: 1000,
     chromePollMs: 5000,
     waitTimeoutMs: 15 * 60 * 1000,
@@ -96,13 +99,18 @@ function passiveSources(host: string, deps: AuthDeps) {
   };
 }
 
-const SOURCE_MESSAGES: Record<CookieSource, string> = {
-  chrome: 'Using OAuth cookie from your Chrome profile',
-  cache: 'Using cached OAuth cookie',
-  headless: 'OAuth cookie refreshed headlessly',
-  interactive: 'OAuth cookie captured!',
-  external: 'OAuth cookie provided by another gemindex-mcp process',
-};
+const LOG_PREFIX = '[gemindex-mcp]';
+
+export function sourceMessage(source: CookieSource, chromeProfile?: string): string {
+  const detail: Record<CookieSource, string> = {
+    chrome: `chrome profile "${chromeProfile ?? '?'}"`,
+    cache: 'cache (~/.gemindex/cookies.json)',
+    headless: 'headless re-auth (~/.gemindex/browser-profile)',
+    interactive: 'login window',
+    external: 'another gemindex-mcp process (via cache)',
+  };
+  return `${LOG_PREFIX} cookie from ${detail[source]}`;
+}
 
 export async function resolveCookie(
   host: string,
@@ -111,6 +119,12 @@ export async function resolveCookie(
   const check = passiveSources(host, deps);
   const quick = await check();
   if (quick) return quick;
+
+  deps.log(
+    `${LOG_PREFIX} no valid cookie in ` +
+      (deps.chromeProfile ? `chrome profile "${deps.chromeProfile}" or ` : '') +
+      'cache; starting browser login'
+  );
 
   const waitStart = deps.now();
   let announcedWait = false;
@@ -144,7 +158,9 @@ export async function resolveCookie(
     }
 
     if (!announcedWait) {
-      deps.log('Another gemindex-mcp process is handling the login; waiting for it...');
+      deps.log(
+        '[gemindex-mcp] another gemindex-mcp process is handling the login; waiting for it...'
+      );
       announcedWait = true;
     }
 
@@ -168,7 +184,7 @@ export async function ensureAuthenticated(
   deps: AuthDeps = defaultAuthDeps(options)
 ): Promise<string> {
   const { cookie, source } = await resolveCookie(host, deps);
-  deps.log(SOURCE_MESSAGES[source]);
+  deps.log(sourceMessage(source, deps.chromeProfile));
   return cookie.value;
 }
 

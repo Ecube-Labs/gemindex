@@ -137,16 +137,16 @@ export async function browserLogin(
   const headlessTimeoutMs = options.headlessTimeoutMs ?? 15_000;
   const loginTimeoutMs = options.loginTimeoutMs ?? 5 * 60 * 1000;
 
-  opts.log('Trying headless re-login with the saved browser profile...');
+  opts.log('[gemindex-mcp] trying headless re-auth with ~/.gemindex/browser-profile...');
   try {
     const result = await runPhase(true, headlessTimeoutMs, opts);
     if (result) return result;
   } catch (error) {
     if (opts.signal?.aborted) throw error;
-    opts.log(`Headless re-login failed: ${(error as Error).message}`);
+    opts.log(`[gemindex-mcp] headless re-auth failed: ${(error as Error).message}`);
   }
 
-  opts.log('Opening browser for OAuth login...');
+  opts.log('[gemindex-mcp] headless re-auth got no cookie; opening login window...');
   opts.log(`Target: ${opts.host}`);
   opts.log('Please complete the login in the browser...');
   const result = await runPhase(false, loginTimeoutMs, opts);

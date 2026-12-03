@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { type AuthDeps, resolveCookie } from './auth.js';
+import { type AuthDeps, ensureAuthenticated, resolveCookie, sourceMessage } from './auth.js';
 import { LoginTimeoutError } from './browser-login.js';
 import { CookieStore, type FoundCookie } from './cookie-store.js';
 import { LoginLock } from './login-lock.js';
@@ -227,6 +227,24 @@ describe('resolveCookie', () => {
       const result = await resolveCookie(HOST, deps);
       assert.equal(result.cookie.value, 'landed-late');
       assert.equal(browserCalls, 0);
+    });
+  });
+
+  describe('log lines', () => {
+    it('names the source and Chrome profile the cookie came from', async () => {
+      deps.chromeProfile = 'Profile 1';
+      chromeCookie = fresh('from-chrome');
+      assert.equal(await ensureAuthenticated(HOST, {}, deps), 'from-chrome');
+      assert.ok(logs.includes('[gemindex-mcp] cookie from chrome profile "Profile 1"'));
+    });
+
+    it('says when it falls through to the browser login', async () => {
+      deps.chromeProfile = 'Default';
+      await ensureAuthenticated(HOST, {}, deps);
+      assert.ok(
+        logs.some((l) => l.includes('no valid cookie in chrome profile "Default" or cache'))
+      );
+      assert.ok(logs.includes(sourceMessage('interactive')));
     });
   });
 });
