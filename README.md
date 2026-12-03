@@ -245,13 +245,22 @@ For environments behind OAuth2 Proxy (e.g., Google SSO), use the `@gemindex/mcp`
 }
 ```
 
-**How it works**:
+**How it works**: the CLI needs the oauth2-proxy `_oauth2_proxy` cookie and tries these sources in order, stopping at the first valid (unexpired) one:
 
-1. On first run, opens a browser for OAuth login
-2. User completes login (Google SSO, etc.)
-3. Captures `_oauth2_proxy` cookie automatically
-4. Caches cookie in `~/.gemindex/cookies.json`
-5. Proxies MCP requests with the cookie header
+1. **Cache**: `~/.gemindex/cookies.json`.
+2. **Your Chrome profile** (macOS only): reads the cookie from Chrome's cookie DB (`~/Library/Application Support/Google/Chrome/<profile>/Cookies`). If you have opened GemIndex in Chrome, no extra login is needed. Any failure (other OS, access denied, format change) falls through silently to the next step.
+3. **Headless re-login**: a headless browser on the dedicated profile `~/.gemindex/browser-profile`. That profile keeps the Google SSO session from your last login, so the cookie usually refreshes without a window.
+4. **Login window**: a visible browser on the same dedicated profile. Complete the Google SSO login there.
+
+The cookie is then cached and sent with every proxied MCP request. If the server rejects an unexpired cookie (for example a revoked session), the CLI goes through the steps again on startup and never reuses the rejected value.
+
+Every Claude/Codex session starts its own `gemindex-mcp`, so steps 2–4 are single-flight. They run only when the cache is missing or expired, and only in the process holding `~/.gemindex/login.lock`. The others wait and use the cookie as soon as it lands in the cache. A login window also closes on its own when the cookie shows up in the cache or in Chrome. On SIGINT/SIGTERM or when the MCP client exits, the browser is closed cleanly.
+
+**Keychain prompt (step 2)**: to decrypt Chrome's cookie, macOS asks whether `security` may use "Chrome Safe Storage". Click **Allow**, not **Always Allow**. "Always Allow" adds the system `security` tool to that item's access list for good, so any program you run could then read the key to all your Chrome cookies and saved passwords without asking. With "Allow" you are asked only when the cache needs a new cookie (about once a week), and only by one process at a time. To undo an earlier "Always Allow": open Keychain Access, search "Chrome Safe Storage", open it, go to **Access Control**, and remove `security` from the list. Use `--no-chrome-cookies` to skip this step entirely.
+
+`~/.gemindex/browser-profile` keeps a long-lived Google session. The automated browser does not encrypt it with your Keychain, so treat the folder like a password and remove it with `rm -rf ~/.gemindex/browser-profile` when you no longer need it. `~/.gemindex` is kept owner-only (0700, `cookies.json` 0600).
+
+`--browser-path` only chooses the browser binary for steps 3–4. It does **not** share your Chrome session: Chrome cannot be driven on its default profile. Use `--chrome-profile` to read the cookie from your own Chrome instead.
 
 **CLI Options**:
 
@@ -259,10 +268,15 @@ For environments behind OAuth2 Proxy (e.g., Google SSO), use the `@gemindex/mcp`
 gemindex-mcp [options]
 
 Options:
-  --host=<url>    Target GemIndex server URL (default: gemindex-stage)
-  --no-auth       Skip OAuth authentication (auto-enabled for localhost)
-  --clear, -c     Clear cached cookie and re-authenticate
-  --help, -h      Show help
+  --host=<url>             Target GemIndex server URL (default: http://localhost:4000)
+  --chrome-profile=<dir>   Chrome profile to read the cookie from, e.g. "Profile 1"
+                           (default: Default, env: GEMINDEX_CHROME_PROFILE)
+  --no-chrome-cookies      Skip reading your Chrome profile (env: GEMINDEX_CHROME_COOKIES=0)
+  --browser-path=<path>    Browser binary for the login window (does not share your session)
+  --no-auth                Skip OAuth authentication (auto-enabled for localhost)
+  --clear, -c              Clear the cached cookie and log in again in the browser
+                           (skips the Chrome profile cookie for this run)
+  --help, -h               Show help
 ```
 
 ### Authentication (Optional)
