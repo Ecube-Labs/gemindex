@@ -73,7 +73,13 @@ export function defaultAuthDeps(options: AuthOptions = {}): AuthDeps {
     lock: new LoginLock(configDir),
     readChrome: !useChrome
       ? async () => null
-      : (host, signal) => readChromeCookie(host, { profile, log, signal }),
+      : (host, signal) =>
+          readChromeCookie(host, {
+            profile,
+            log,
+            signal,
+            accept: (value) => !options.rejectedValues?.includes(value),
+          }),
     browserLogin: (opts) =>
       browserLogin({
         ...opts,
@@ -127,8 +133,6 @@ function holderSources(host: string, deps: AuthDeps) {
 }
 
 const LOG_PREFIX = '[gemindex-mcp]';
-/** Lock holders refresh the lock this often; well under the 10-minute stale age. */
-const LOCK_HEARTBEAT_MS = 60 * 1000;
 
 export function sourceMessage(source: CookieSource, chromeProfile?: string): string {
   const detail: Record<CookieSource, string> = {
@@ -155,13 +159,23 @@ export async function resolveCookie(
     if (deps.signal?.aborted) throw new Error('Authentication aborted');
 
     if (deps.lock.tryAcquire()) {
-      const unregister = onShutdown(() => deps.lock.release());
-      const heartbeat = setInterval(() => deps.lock.touch(), LOCK_HEARTBEAT_MS);
-      heartbeat.unref();
+      // Every Chrome read (sqlite3, the Keychain prompt) runs under the lock. On shutdown the
+      // signal kills them, and the lock is released only after they have exited.
+      const inflight = new Set<Promise<unknown>>();
+      const sources = holderSources(host, deps);
+      const check: typeof sources = (signal) => {
+        const run = sources(signal);
+        inflight.add(run);
+        void run.catch(() => {}).finally(() => inflight.delete(run));
+        return run;
+      };
+      const unregister = onShutdown(async () => {
+        await Promise.allSettled([...inflight]);
+        deps.lock.release();
+      });
       try {
         // The cache again (another process may have just finished), then the Chrome DB.
-        const check = holderSources(host, deps);
-        const passive = await check();
+        const passive = await check(deps.signal);
         if (passive)
           return passive.source === 'cache' ? { ...passive, source: 'external' } : passive;
 
@@ -192,7 +206,6 @@ export async function resolveCookie(
         if (error instanceof LoginTimeoutError) deps.lock.recordFailure(error.message, host);
         throw error;
       } finally {
-        clearInterval(heartbeat);
         deps.lock.release();
         unregister();
       }

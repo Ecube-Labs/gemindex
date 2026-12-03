@@ -15,6 +15,7 @@ import {
   pathMatches,
   readChromeCookie,
   resetKeychainCache,
+  runCommand,
 } from './chrome-cookies.js';
 
 const PASSWORD = 'test-safe-storage-password';
@@ -194,6 +195,23 @@ describe('readChromeCookie', () => {
     assert.equal((await read(fakeExec(rows)))?.value, 'newer');
   });
 
+  it('skips a candidate the server already rejected and uses the next one', async () => {
+    const rows = [
+      row({
+        host_key: '.example.com',
+        expires_utc: epochMsToChromeTime(NOW + 3 * DAY),
+        encrypted_hex: encrypt('rejected', '.example.com', 24),
+      }),
+      row({
+        host_key: '.example.com',
+        expires_utc: epochMsToChromeTime(NOW + DAY),
+        encrypted_hex: encrypt('good', '.example.com', 24),
+      }),
+    ];
+    const accept = (value: string) => value !== 'rejected';
+    assert.equal((await read(fakeExec(rows), { accept }))?.value, 'good');
+  });
+
   it('asks the Keychain again after an unanswered prompt, but not right away', async () => {
     let attempts = 0;
     const exec = fakeExec([row({ host_key: '.example.com' })], () => {
@@ -308,3 +326,22 @@ describe(
     });
   }
 );
+
+describe('runCommand', () => {
+  it('settles only after a cancelled child has exited', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemindex-exec-test-'));
+    try {
+      const marker = path.join(dir, 'exited');
+      // The child takes a moment to exit after SIGTERM, like a Keychain prompt being torn down.
+      const script = `trap 'sleep 0.3; touch "${marker}"; exit 1' TERM; sleep 5 & wait`;
+      const abort = new AbortController();
+      const running = runCommand('/bin/sh', ['-c', script], 10_000, abort.signal);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      abort.abort();
+      await assert.rejects(running);
+      assert.equal(fs.existsSync(marker), true, 'settled before the child exited');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

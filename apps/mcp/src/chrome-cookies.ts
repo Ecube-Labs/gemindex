@@ -64,13 +64,37 @@ export interface ChromeCookieOptions {
   log?: (message: string) => void;
   /** Kills a running sqlite3 / Keychain lookup (the login lock is about to be released). */
   signal?: AbortSignal;
+  /** Returns false for a value the server already rejected, so the next candidate is tried. */
+  accept?: (value: string) => boolean;
 }
 
-const defaultExec: ExecFn = (file, args, timeoutMs, signal) =>
+/**
+ * Runs `file` and settles only once the child has exited ('close'), even when it is killed by
+ * the timeout or `signal`: execFile's callback can fire on an abort before the child is gone,
+ * and the caller releases the login lock right after.
+ */
+export const runCommand: ExecFn = (file, args, timeoutMs, signal) =>
   new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024, signal }, (err, stdout) =>
-      err ? reject(err) : resolve(stdout)
+    let outcome: { error: Error | null; stdout: string } | null = null;
+    let closed = false;
+    const settle = () => {
+      if (!outcome || !closed) return;
+      if (outcome.error) reject(outcome.error);
+      else resolve(outcome.stdout);
+    };
+    const child = execFile(
+      file,
+      args,
+      { timeout: timeoutMs, maxBuffer: 1024 * 1024, signal },
+      (error, stdout) => {
+        outcome = { error, stdout };
+        settle();
+      }
     );
+    child.on('close', () => {
+      closed = true;
+      settle();
+    });
   });
 
 export function chromeTimeToEpochMs(expiresUtc: string): number {
@@ -261,10 +285,11 @@ export async function readChromeCookie(
     profile = DEFAULT_CHROME_PROFILE,
     chromeDir = DEFAULT_CHROME_DIR,
     platform = process.platform,
-    exec = defaultExec,
+    exec = runCommand,
     now = Date.now,
     log = () => {},
     signal,
+    accept = () => true,
   } = options;
 
   if (platform !== 'darwin') return null;
@@ -297,7 +322,7 @@ export async function readChromeCookie(
         }
       }
       const cookie = { value, expires };
-      if (isFresh(cookie, now())) return cookie;
+      if (isFresh(cookie, now()) && accept(value)) return cookie;
     }
     return null;
   } catch (error) {

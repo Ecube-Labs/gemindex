@@ -4,14 +4,11 @@
  * Every Claude/Codex session starts its own gemindex-mcp process. Only the process holding
  * `~/.gemindex/login.lock` may launch a browser; the others wait for a cookie to show up.
  */
+import { execFileSync } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-/** A lock older than this is abandoned even if its pid is alive (pids get reused). */
-export const DEFAULT_LOCK_STALE_MS = 10 * 60 * 1000;
-/** A takeover guard older than this (or whose pid is dead) was abandoned mid-takeover. */
-const TAKEOVER_STALE_MS = 30 * 1000;
 /** Each level is one process that crashed mid-takeover; give up beyond a few. */
 const MAX_GUARD_DEPTH = 3;
 
@@ -28,10 +25,10 @@ export interface LoginFailure {
 }
 
 export interface LoginLockOptions {
-  staleMs?: number;
   now?: () => number;
   pid?: number;
-  isAlive?: (pid: number) => boolean;
+  /** Whether `pid` is still the process that wrote a file at `since` (epoch ms). */
+  isAlive?: (pid: number, since: number) => boolean;
 }
 
 /** The guard a process must hold to remove `target` while it contains `raw`. */
@@ -61,23 +58,45 @@ function nonce(): string {
   return crypto.randomBytes(6).toString('hex');
 }
 
-export function isProcessAlive(pid: number): boolean {
+/** Start time of `pid` in epoch ms (1 s resolution), or null when it cannot be read. */
+function processStartTime(pid: number): number | null {
+  try {
+    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    const started = Date.parse(out.trim());
+    return Number.isNaN(started) ? null : started;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the process that wrote a lock at `since` is still running. A live pid that started
+ * after `since` is a different process that reused the pid. There is deliberately no age
+ * limit: a live holder (even one paused, or a Mac that slept) keeps its lock, so it can never
+ * resume and act on a lock someone else already took over.
+ */
+export function isProcessAlive(pid: number, since: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     // EPERM: the process exists but belongs to someone else.
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
   }
+  const started = processStartTime(pid);
+  // lstart is truncated to the second, so it never reads later than the true start.
+  return started === null || started <= since;
 }
 
 export class LoginLock {
   readonly file: string;
   readonly failureFile: string;
-  private readonly staleMs: number;
   private readonly now: () => number;
   private readonly pid: number;
-  private readonly isAlive: (pid: number) => boolean;
+  private readonly isAlive: (pid: number, since: number) => boolean;
   private held = false;
 
   constructor(
@@ -86,7 +105,6 @@ export class LoginLock {
   ) {
     this.file = path.join(dir, 'login.lock');
     this.failureFile = path.join(dir, 'login-failed.json');
-    this.staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
     this.now = options.now ?? Date.now;
     this.pid = options.pid ?? process.pid;
     this.isAlive = options.isAlive ?? isProcessAlive;
@@ -97,10 +115,11 @@ export class LoginLock {
     return raw === null ? null : parseInfo(raw);
   }
 
+  /** Stale: written by a process that is gone. Lock and guard files use the same rule. */
   private isStale(info: LockInfo | null): boolean {
-    // Unreadable content means a holder died mid-write (or garbage): treat as stale.
+    // Unreadable content means garbage (files are written atomically): treat as stale.
     if (!info || typeof info.pid !== 'number') return true;
-    return !this.isAlive(info.pid) || this.now() - info.createdAt > this.staleMs;
+    return !this.isAlive(info.pid, info.createdAt);
   }
 
   /** Whether another live process currently holds the lock. */
@@ -146,10 +165,10 @@ export class LoginLock {
     let ours = this.create(guard);
     if (!ours) {
       const guardRaw = readRaw(guard);
-      if (guardRaw === null || !this.isAbandonedGuard(guardRaw)) return false;
-      if (!this.removeIfUnchanged(guard, guardRaw, (r) => this.isAbandonedGuard(r), depth + 1)) {
-        return false;
-      }
+      // A guard is held for milliseconds; one whose process is gone was abandoned mid-takeover.
+      const abandoned = (r: string) => this.isStale(parseInfo(r));
+      if (guardRaw === null || !abandoned(guardRaw)) return false;
+      if (!this.removeIfUnchanged(guard, guardRaw, abandoned, depth + 1)) return false;
       ours = this.create(guard);
       if (!ours) return false;
     }
@@ -160,16 +179,9 @@ export class LoginLock {
       fs.rmSync(target, { force: true });
       return true;
     } finally {
-      // Drop our guard, unless it was itself judged abandoned and replaced meanwhile.
-      if (readRaw(guard) === ours) fs.rmSync(guard, { force: true });
+      // Only we can remove our guard while we run (we are alive), so this is still ours.
+      fs.rmSync(guard, { force: true });
     }
-  }
-
-  /** A guard is held for milliseconds; one from a dead process or older than 30 s is abandoned. */
-  private isAbandonedGuard(raw: string): boolean {
-    const info = parseInfo(raw);
-    if (!info || typeof info.pid !== 'number') return true;
-    return !this.isAlive(info.pid) || this.now() - info.createdAt >= TAKEOVER_STALE_MS;
   }
 
   /**
@@ -188,22 +200,6 @@ export class LoginLock {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       return null;
     } finally {
-      fs.rmSync(tmp, { force: true });
-    }
-  }
-
-  /**
-   * Refreshes the lock's timestamp while we hold it, so a long login (slow launch plus the
-   * full login timeout) is never mistaken for a stale lock by a waiting process.
-   */
-  touch(): void {
-    if (!this.held || this.read()?.pid !== this.pid) return;
-    const tmp = `${this.file}.${this.pid}.tmp`;
-    try {
-      const content = { pid: this.pid, createdAt: this.now(), nonce: nonce() };
-      fs.writeFileSync(tmp, JSON.stringify(content), { mode: 0o600 });
-      fs.renameSync(tmp, this.file);
-    } catch {
       fs.rmSync(tmp, { force: true });
     }
   }

@@ -19,10 +19,12 @@ export function onShutdown(fn: Cleanup): () => void {
 }
 
 /**
- * Upper bound for all cleanups. It covers a browser launch in progress (capped at 20 s in
- * browser-login.ts) plus closing it, so the browser is closed by us rather than killed.
+ * Upper bound for all cleanups, sized to Playwright's worst case so the browser is closed by
+ * us rather than killed: a launch capped at 20 s (browser-login.ts) that then cleans up the
+ * half-started browser, or a close, each within Playwright's 30 s graceful-close window.
+ * A cleanup that is still running at this point is hung, and exiting is the only way out.
  */
-const CLEANUP_TIMEOUT_MS = 30_000;
+const CLEANUP_TIMEOUT_MS = 60_000;
 
 /**
  * Runs every cleanup once, then exits. Later calls (e.g. the auth error raised because the

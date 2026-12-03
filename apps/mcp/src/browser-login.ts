@@ -87,6 +87,42 @@ function toFoundCookie(cookie: BrowserCookie, now: number): FoundCookie {
 }
 
 /**
+ * Polls `checkExternal` in the background for the whole login (both phases), so a Keychain
+ * prompt never stalls polling the browser's own cookie and is not cut off when the headless
+ * phase hands over to the window. `stop()` cancels a read still running and waits for it.
+ */
+function externalPoller(opts: BrowserLoginOptions) {
+  const abort = new AbortController();
+  const onAbort = () => abort.abort();
+  opts.signal?.addEventListener('abort', onAbort);
+  let cookie: FoundCookie | null = null;
+  let pending: Promise<void> | null = null;
+  return {
+    get cookie() {
+      return cookie;
+    },
+    poll() {
+      pending ??= opts
+        .checkExternal(abort.signal)
+        .then((found) => {
+          if (found && !abort.signal.aborted) cookie = found;
+        })
+        .catch(() => {})
+        .finally(() => {
+          pending = null;
+        });
+    },
+    async stop() {
+      abort.abort();
+      opts.signal?.removeEventListener('abort', onAbort);
+      await pending;
+    },
+  };
+}
+
+type ExternalPoller = ReturnType<typeof externalPoller>;
+
+/**
  * Runs one browser phase: open `host`, then poll until the cookie appears, another source
  * delivers one, the window is closed, the deadline passes, or shutdown aborts.
  * The context is always closed (awaited) before returning.
@@ -95,7 +131,8 @@ async function runPhase(
   headless: boolean,
   timeoutMs: number,
   opts: Required<Pick<BrowserLoginOptions, 'launch' | 'pollMs' | 'sleep' | 'now' | 'log'>> &
-    BrowserLoginOptions
+    BrowserLoginOptions,
+  external: ExternalPoller
 ): Promise<{ cookie: FoundCookie; source: BrowserLoginSource } | null> {
   const launching = opts.launch({
     userDataDir: opts.profileDir,
@@ -125,23 +162,6 @@ async function runPhase(
     closedByUser = true;
   });
 
-  // A Keychain prompt can make the Chrome check slow; run it in the background so it never
-  // stalls polling the browser's own cookie.
-  const external: { cookie: FoundCookie | null } = { cookie: null };
-  const externalAbort = new AbortController();
-  let externalPending: Promise<void> | null = null;
-  const pollExternal = () => {
-    externalPending ??= opts
-      .checkExternal(externalAbort.signal)
-      .then((cookie) => {
-        if (cookie && !externalAbort.signal.aborted) external.cookie = cookie;
-      })
-      .catch(() => {})
-      .finally(() => {
-        externalPending = null;
-      });
-  };
-
   try {
     // Drop the oauth2-proxy cookie left in the profile by an earlier run, so the cookie we
     // pick up below is the one the server issues now (the Google session cookies stay).
@@ -160,15 +180,16 @@ async function runPhase(
 
       // Ask for the cookies the browser would send to the MCP endpoint itself (domain,
       // path and Secure all checked), which is where the proxy sends this cookie.
-      const found = (await context.cookies(`${opts.host}/mcp`).catch(() => [])).find(
-        (c) => c.name === COOKIE_NAME
-      );
-      const cookie = found && toFoundCookie(found, opts.now());
-      if (cookie && isFresh(cookie, opts.now()) && (opts.accept?.(cookie.value) ?? true)) {
+      // Check every same-name candidate: a stale or rejected one must not hide a good one.
+      const cookie = (await context.cookies(`${opts.host}/mcp`).catch(() => []))
+        .filter((c) => c.name === COOKIE_NAME)
+        .map((c) => toFoundCookie(c, opts.now()))
+        .find((c) => isFresh(c, opts.now()) && (opts.accept?.(c.value) ?? true));
+      if (cookie) {
         return { cookie, source: headless ? 'headless' : 'interactive' };
       }
 
-      pollExternal();
+      external.poll();
       if (external.cookie) return { cookie: external.cookie, source: 'external' };
 
       await opts.sleep(opts.pollMs);
@@ -176,11 +197,8 @@ async function runPhase(
     if (headless) return null;
     throw new LoginTimeoutError('Login timeout - please try again');
   } finally {
-    // Cancel and wait for a Chrome read still running, so it cannot prompt the Keychain or
-    // save a late cookie after we return (and the caller releases the lock).
-    externalAbort.abort();
     // Close first, then unregister: a shutdown arriving mid-close must still wait for it.
-    await Promise.all([externalPending, closeContext()]);
+    await closeContext();
     unregister();
   }
 }
@@ -199,19 +217,26 @@ export async function browserLogin(
   const headlessTimeoutMs = options.headlessTimeoutMs ?? 15_000;
   const loginTimeoutMs = options.loginTimeoutMs ?? 5 * 60 * 1000;
 
-  opts.log('[gemindex-mcp] trying headless re-auth with ~/.gemindex/browser-profile...');
+  const external = externalPoller(opts);
   try {
-    const result = await runPhase(true, headlessTimeoutMs, opts);
-    if (result) return result;
-  } catch (error) {
-    if (opts.signal?.aborted) throw error;
-    opts.log(`[gemindex-mcp] headless re-auth failed: ${(error as Error).message}`);
-  }
+    opts.log('[gemindex-mcp] trying headless re-auth with ~/.gemindex/browser-profile...');
+    try {
+      const result = await runPhase(true, headlessTimeoutMs, opts, external);
+      if (result) return result;
+    } catch (error) {
+      if (opts.signal?.aborted) throw error;
+      opts.log(`[gemindex-mcp] headless re-auth failed: ${(error as Error).message}`);
+    }
 
-  opts.log('[gemindex-mcp] headless re-auth got no cookie; opening login window...');
-  opts.log(`Target: ${opts.host}`);
-  opts.log('Please complete the login in the browser...');
-  const result = await runPhase(false, loginTimeoutMs, opts);
-  // runPhase only returns null for headless runs.
-  return result!;
+    opts.log('[gemindex-mcp] headless re-auth got no cookie; opening login window...');
+    opts.log(`Target: ${opts.host}`);
+    opts.log('Please complete the login in the browser...');
+    const result = await runPhase(false, loginTimeoutMs, opts, external);
+    // runPhase only returns null for headless runs.
+    return result!;
+  } finally {
+    // Cancel and wait for a Chrome read still running, so it cannot prompt the Keychain or
+    // save a late cookie after we return (and the caller releases the lock).
+    await external.stop();
+  }
 }

@@ -13,13 +13,16 @@ describe('LoginLock', () => {
   let dir: string;
   let now: number;
   const alive = new Set<number>();
-  const lock = (pid: number, staleMs = 60_000) =>
-    new LoginLock(dir, { pid, staleMs, now: () => now, isAlive: (p) => alive.has(p) });
+  /** Pids now used by a process that started at this time (a reused pid). */
+  const startedAt = new Map<number, number>();
+  const isAlive = (p: number, since: number) => alive.has(p) && (startedAt.get(p) ?? 0) <= since;
+  const lock = (pid: number) => new LoginLock(dir, { pid, now: () => now, isAlive });
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemindex-lock-test-'));
     now = 1_000_000;
     alive.clear();
+    startedAt.clear();
     alive.add(1).add(2);
   });
 
@@ -42,10 +45,16 @@ describe('LoginLock', () => {
     assert.equal(lock(2).tryAcquire(), true);
   });
 
-  it('takes over a lock older than the stale age even if the pid is alive', () => {
+  it('takes over a lock whose pid now belongs to a newer process', () => {
     assert.equal(lock(1).tryAcquire(), true);
-    now += 60_001;
+    startedAt.set(1, now + 5_000); // 1 died and its pid was reused
     assert.equal(lock(2).tryAcquire(), true);
+  });
+
+  it('never takes a lock from a live holder, however long it holds it', () => {
+    assert.equal(lock(1).tryAcquire(), true);
+    now += 24 * 60 * 60 * 1000; // e.g. the Mac slept with a login window open
+    assert.equal(lock(2).tryAcquire(), false);
   });
 
   it('treats an unreadable lock file as stale', () => {
@@ -95,13 +104,15 @@ describe('LoginLock', () => {
     );
   });
 
-  it('stays fresh past the stale age while the holder keeps touching it', () => {
-    const a = lock(1);
-    assert.equal(a.tryAcquire(), true);
-    now += 50_000;
-    a.touch();
-    now += 50_000; // 100 s after acquiring, 50 s after the last touch (stale age 60 s)
+  it('a paused live takeover keeps its guard, so nobody else replaces the lock meanwhile', () => {
+    assert.equal(lock(300).tryAcquire(), true); // holder 300 then dies
+    const file = path.join(dir, 'login.lock');
+    const guard = guardPath(file, fs.readFileSync(file, 'utf-8'));
+    // Process 1 took the guard and was then paused (long past any timeout) mid-takeover.
+    fs.writeFileSync(guard, JSON.stringify({ pid: 1, createdAt: now }));
+    now += 10 * 60 * 1000;
     assert.equal(lock(2).tryAcquire(), false);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf-8')).pid, 300);
   });
 
   it('does not touch a stale lock while another process holds its takeover guard', () => {

@@ -235,4 +235,40 @@ describe('browserLogin', () => {
     });
     assert.deepEqual(urls, [`${HOST}/mcp`]);
   });
+
+  it('keeps a Chrome read (Keychain prompt) running from headless into the window', async () => {
+    plan.interactive = 3;
+    const signals: AbortSignal[] = [];
+    let abortedAtWindow: boolean | undefined;
+    await run({
+      checkExternal: (signal) => {
+        signals.push(signal);
+        // An unanswered prompt: it ends only when cancelled.
+        return new Promise((resolve) => signal.addEventListener('abort', () => resolve(null)));
+      },
+      launch: async (opts) => {
+        if (!opts.headless) abortedAtWindow = signals[0]?.aborted;
+        return launch(opts);
+      },
+    });
+    assert.equal(signals.length, 1, 'one read for the whole login');
+    assert.equal(abortedAtWindow, false);
+  });
+
+  it('uses a good cookie even when a rejected one with the same name comes first', async () => {
+    plan.headless = 0;
+    const result = await run({
+      accept: (value) => value !== 'stale',
+      launch: async (opts) => {
+        const ctx = await launch(opts);
+        const cookies = ctx.cookies.bind(ctx);
+        ctx.cookies = async (url) => [
+          { name: '_oauth2_proxy', value: 'stale', expires: cookieExpiresSec },
+          ...(await cookies(url)),
+        ];
+        return ctx;
+      },
+    });
+    assert.equal(result.cookie.value, 'cookie-true');
+  });
 });
