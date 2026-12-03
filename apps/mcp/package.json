@@ -1,6 +1,6 @@
 {
   "name": "@gemindex/mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP stdio proxy CLI for GemIndex with OAuth2 Proxy support",
   "type": "module",
   "license": "MIT",
